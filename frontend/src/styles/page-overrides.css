@@ -288,57 +288,6 @@
   box-shadow: 0 0 7px rgb(34 197 94 / 60%);
 }
 
-.library-lyrics-search {
-  padding: 16px 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 10px;
-  border-bottom: 1px solid var(--glass-border);
-}
-
-.library-lyrics-search label,
-.library-lyrics-picker {
-  min-width: 0;
-  display: grid;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-size: 0.75rem;
-}
-
-.library-lyrics-search input,
-.library-lyrics-picker select {
-  width: 100%;
-  min-width: 0;
-  height: 38px;
-  padding: 0 10px;
-  border: 1px solid var(--input-border);
-  border-radius: var(--radius-sm);
-  outline: none;
-  color: var(--text-primary);
-  background: var(--input-bg);
-  font: inherit;
-}
-
-.library-lyrics-search input:focus,
-.library-lyrics-picker select:focus {
-  border-color: var(--accent);
-}
-
-.library-lyrics-search > button {
-  min-height: 38px;
-  white-space: nowrap;
-}
-
-.library-lyrics-search > button:disabled {
-  cursor: wait;
-  opacity: 0.65;
-}
-
-.library-lyrics-picker {
-  padding-top: 12px;
-}
-
 .library-lyrics-window {
   height: 300px;
   padding: 8px 4px;
@@ -417,14 +366,6 @@
 @media (max-width: 600px) {
   .library-lyrics {
     padding: 16px;
-  }
-
-  .library-lyrics-search {
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .library-lyrics-search > button {
-    grid-column: 1 / -1;
   }
 }
 

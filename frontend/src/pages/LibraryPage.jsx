@@ -8,7 +8,7 @@ import { showToast } from '../utils/toast';
 
 // Импорт компонентов
 import PlayerControls from '../components/PlayerControls';
-import LyricsPanel from '../components/LyricsPanel';
+import Lyrics from '../components/Lyrics';
 import EditTrackModal from '../components/EditTrackModal';
 import Sidebar from '../components/Sidebar';
 
@@ -88,6 +88,7 @@ export default function LibraryPage() {
   // Вкладки
   const [activeTab, setActiveTab] = useState('library');
   const [queueTracks, setQueueTracks] = useState(QueueStore.getQueue());
+  const [showLyrics, setShowLyrics] = useState(false);
 
   // Модалки
   const [showAddUrlModal, setShowAddUrlModal] = useState(false);
@@ -599,12 +600,21 @@ export default function LibraryPage() {
         <main className="library-main">
           <div className="page-header-wrap">
             <div>
-              <h2>Медиотека</h2>
+              <h2>Медиатека</h2>
               <p className="text-sm text-muted" style={{ marginTop: 2 }}>Слушайте сохранённые треки как в обычном аудиоплеере</p>
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <label className="btn" htmlFor="localFileInput"><i className="fa-solid fa-file-audio" /> Загрузить файл</label>
               <button className="btn" onClick={() => setShowAddUrlModal(true)}><i className="fa-solid fa-plus" /> Добавить по ссылке</button>
+              <button
+                className={`btn${showLyrics ? ' btn-accent' : ''}`}
+                type="button"
+                aria-expanded={showLyrics}
+                aria-controls="lyrics-panel"
+                onClick={() => setShowLyrics((visible) => !visible)}
+              >
+                <i className="fa-solid fa-microphone-lines" /> Lyrics
+              </button>
             </div>
           </div>
 
@@ -625,11 +635,13 @@ export default function LibraryPage() {
             onToggleRepeat={handleRepeatToggle}
           />
 
-          <LyricsPanel
-            track={currentTrack}
-            currentTime={currentTime}
-            onSeek={seekTo}
-          />
+          {showLyrics && (
+            <Lyrics
+              track={currentTrack}
+              currentTime={currentTime}
+              onSeek={seekTo}
+            />
+          )}
 
           <input id="localFileInput" type="file" accept="audio/*" multiple style={{ display: 'none' }} onChange={uploadFiles} />
 
