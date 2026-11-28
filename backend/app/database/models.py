@@ -25,6 +25,7 @@ class UserRole(str, enum.Enum):
 class SourceEnum(str, enum.Enum):
     SOUNDCLOUD = "soundcloud"
     YOUTUBE = "youtube"
+    DEEZER = "deezer"
     LOCAL = "local"
 
 

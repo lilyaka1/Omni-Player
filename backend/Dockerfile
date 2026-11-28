@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt ./
 ENV PIP_DEFAULT_TIMEOUT=120
 RUN pip install --no-cache-dir --retries 10 --default-timeout 120 -r requirements.txt
+RUN pip install --no-cache-dir --retries 10 --default-timeout 120 --no-deps spotdl==4.5.2
 
 # Copy application
 COPY . .

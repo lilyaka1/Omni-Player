@@ -66,6 +66,8 @@ git clone https://github.com/lilyaka1/Omni-Player.git
 cd Omni-Player
 
 # Запуск всего стека
+cp backend/.env.example backend/.env
+# Заполнить SPOTIFY_CLIENT_ID и SPOTIFY_CLIENT_SECRET в backend/.env для spotDL
 docker compose up --build
 ```
 

@@ -4,11 +4,19 @@ Handles track metadata extraction and library management
 """
 import asyncio
 import os
+import threading
+import re
+import shlex
+import subprocess
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Dict, Optional, List
 from sqlalchemy.orm import Session
 import yt_dlp
+import httpx
+from spotdl.download.downloader import Downloader
+from spotdl.types.song import Song
+from spotdl.utils.spotify import SpotifyClient
 
 import hashlib
 import mimetypes
@@ -19,6 +27,20 @@ from app.core.config import get_settings
 from app.services.metadata import split_artist_title
 
 settings = get_settings()
+_spotify_client_lock = threading.Lock()
+
+
+def _get_spotify_client():
+    """Return spotDL's singleton Spotify client without reinitializing it."""
+    with _spotify_client_lock:
+        try:
+            return SpotifyClient()
+        except Exception:
+            return SpotifyClient.init(
+                client_id=os.getenv('SPOTIFY_CLIENT_ID'),
+                client_secret=os.getenv('SPOTIFY_CLIENT_SECRET'),
+                no_cache=True,
+            )
 
 
 def parse_url(url: str) -> tuple[SourceEnum, str]:
@@ -28,7 +50,12 @@ def parse_url(url: str) -> tuple[SourceEnum, str]:
         parts = url.split('/')
         track_id = parts[-1] if parts else url
         return SourceEnum.SOUNDCLOUD, track_id
-    elif 'youtube.com' in url or 'youtu.be' in url:
+    elif 'deezer.com' in url:
+        match = re.search(r"/(?:track|us/track|[a-z]{2}/track)/(\d+)", url)
+        if not match:
+            raise ValueError("A Deezer track URL is required")
+        return SourceEnum.DEEZER, match.group(1)
+    elif 'youtube.com' in url or 'youtu.be' in url or 'open.spotify.com' in url:
         # Простой парсинг
         if 'v=' in url:
             track_id = url.split('v=')[1].split('&')[0]
@@ -171,6 +198,46 @@ class TrackService:
     
     async def _extract_metadata(self, url: str) -> Dict:
         """Получить metadata через yt-dlp"""
+        if 'deezer.com' in url:
+            _, track_id = parse_url(url)
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    response = await client.get(f"https://api.deezer.com/track/{track_id}")
+                    response.raise_for_status()
+                    item = response.json()
+            except Exception as exc:
+                raise ValueError(f"Could not load Deezer metadata: {exc}") from exc
+            if not item or item.get("error"):
+                raise ValueError("Deezer track was not found")
+            artist = (item.get("artist") or {}).get("name") or "Unknown"
+            album = item.get("album") or {}
+            return {
+                "title": item.get("title") or "Unknown",
+                "uploader": artist,
+                "artist": artist,
+                "duration": item.get("duration"),
+                "thumbnail": album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium"),
+                "album": album.get("title"),
+                "release_year": int((item.get("release_date") or "")[:4]) if (item.get("release_date") or "")[:4].isdigit() else None,
+                "acodec": "mp3",
+                "abr": 320,
+            }
+        if 'open.spotify.com' in url and '/track/' in url:
+            def _spotdl_metadata():
+                _get_spotify_client()
+                song = Song.from_url(url)
+                return {
+                    'title': song.name,
+                    'uploader': song.artist,
+                    'artist': song.artist,
+                    'duration': song.duration,
+                    'thumbnail': song.cover_url,
+                    'album': song.album_name,
+                    'release_year': song.year,
+                    'spotify_song': song,
+                }
+            return await asyncio.to_thread(_spotdl_metadata)
+
         def _sync_extract():
             ydl_opts = {
                 'quiet': True,
@@ -193,7 +260,69 @@ class TrackService:
         info: Dict,
         target_downloads_dir: Optional[str] = None,
     ) -> Optional[str]:
-        """Скачать аудиофайл локально"""
+        """Скачать аудиофайл локально.
+
+        Deezer links are intentionally handled here (the personal-library
+        pipeline) and never by the room downloader.
+        """
+        if 'deezer.com' in url:
+            return await self._download_deezer_audio(url, target_downloads_dir)
+        if 'open.spotify.com' in url and '/track/' in url:
+            def _spotdl_download():
+                downloads_dir = Path(target_downloads_dir or settings.DOWNLOADS_DIR)
+                downloads_dir.mkdir(parents=True, exist_ok=True)
+
+                # spotDL resolves the Spotify metadata to a matching YouTube Music
+                # source and downloads the audio from there.
+                _get_spotify_client()
+                song = info.get('spotify_song') or Song.from_url(url)
+                downloader = Downloader({
+                    'audio_providers': ['youtube-music'],
+                    'output': str(downloads_dir / '{artists} - {title}.{output-ext}'),
+                    'format': 'mp3',
+                    'bitrate': '192k',
+                    'lyrics_providers': [],
+                    'overwrite': 'skip',
+                    'threads': 1,
+                })
+                _, downloaded = downloader.download_song(song)
+                if not downloaded or not Path(downloaded).exists():
+                    return None
+                final_path = Path(downloaded)
+                sha256 = hashlib.sha256()
+                with final_path.open('rb') as fh:
+                    for chunk in iter(lambda: fh.read(8192), b''):
+                        sha256.update(chunk)
+                canonical = sha256.hexdigest()
+                storage = get_storage()
+                stored_path = storage.save_file(str(final_path), dest_name=final_path.name)
+                return {'final_path': stored_path, 'canonical': canonical}
+
+            try:
+                result = await asyncio.to_thread(_spotdl_download)
+            except Exception as exc:
+                print(f"Error downloading Spotify track with spotDL: {exc}")
+                return None
+            if not result:
+                return None
+            existing_asset = self.db.query(MediaAsset).filter(
+                MediaAsset.canonical_key == result['canonical']
+            ).first()
+            if existing_asset:
+                media_asset = existing_asset
+            else:
+                final_path = result['final_path']
+                media_asset = MediaAsset(
+                    storage_path=str(final_path),
+                    size=os.path.getsize(final_path),
+                    mime='audio/mpeg',
+                    canonical_key=result['canonical'],
+                )
+                self.db.add(media_asset)
+                self.db.commit()
+                self.db.refresh(media_asset)
+            return {'local_path': result['final_path'], 'media_asset_id': media_asset.id, 'canonical': result['canonical']}
+
         def _sync_download():
             try:
                 # Создать папку downloads если не существует
@@ -276,6 +405,89 @@ class TrackService:
             self.db.refresh(media_asset)
 
         return {'local_path': final_path, 'media_asset_id': media_asset.id, 'canonical': canonical}
+
+    async def _download_deezer_audio(
+        self,
+        url: str,
+        target_downloads_dir: Optional[str] = None,
+    ) -> Optional[Dict]:
+        """Run Deezer DL for a personal-library track and register its file."""
+        downloads_dir = Path(target_downloads_dir or settings.DOWNLOADS_DIR).resolve()
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+
+        def _sync_download():
+            command_template = settings.DEEZER_DL_COMMAND.strip()
+            if not command_template:
+                raise RuntimeError("DEEZER_DL_COMMAND is not configured")
+            command = shlex.split(command_template)
+            if not command:
+                raise RuntimeError("DEEZER_DL_COMMAND is not configured")
+            has_url_placeholder = any("{url}" in part for part in command)
+            command = [part.replace("{url}", url).replace("{output_dir}", str(downloads_dir)) for part in command]
+            if not has_url_placeholder:
+                command.append(url)
+
+            before = {path.resolve() for path in downloads_dir.rglob("*") if path.is_file()}
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=downloads_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=settings.DEEZER_DL_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError("Deezer DL is not installed or is not on PATH") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Deezer DL download timed out") from exc
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout or "unknown error").strip()[-500:]
+                raise RuntimeError(f"Deezer DL failed: {detail}")
+
+            audio_extensions = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
+            created = [
+                path for path in downloads_dir.rglob("*")
+                if path.is_file() and path.resolve() not in before and path.suffix.lower() in audio_extensions
+            ]
+            if not created:
+                raise RuntimeError("Deezer DL completed without creating an audio file")
+            final_path = max(created, key=lambda path: path.stat().st_mtime)
+            sha256 = hashlib.sha256()
+            with final_path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(8192), b""):
+                    sha256.update(chunk)
+            return {"final_path": str(final_path), "canonical": sha256.hexdigest()}
+
+        try:
+            result = await asyncio.to_thread(_sync_download)
+        except Exception as exc:
+            print(f"Error downloading Deezer track with Deezer DL: {exc}")
+            return None
+
+        existing_asset = self.db.query(MediaAsset).filter(
+            MediaAsset.canonical_key == result["canonical"]
+        ).first()
+        if existing_asset:
+            media_asset = existing_asset
+        else:
+            final_path = result["final_path"]
+            media_asset = MediaAsset(
+                storage_path=final_path,
+                size=os.path.getsize(final_path),
+                mime=mimetypes.guess_type(final_path)[0] or "audio/mpeg",
+                canonical_key=result["canonical"],
+            )
+            self.db.add(media_asset)
+            self.db.commit()
+            self.db.refresh(media_asset)
+        return {
+            "local_path": result["final_path"],
+            "media_asset_id": media_asset.id,
+            "canonical": result["canonical"],
+        }
     
     def get_user_library(self, user_id: int, skip: int = 0, limit: int = 100) -> List[Dict]:
         """Получить библиотеку пользователя"""

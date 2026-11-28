@@ -60,6 +60,7 @@ yarn-error.log*
 pnpm-debug.log*
 
 # Database
+backend/.env
 *.sqlite3
 *.db
 *.sqlite

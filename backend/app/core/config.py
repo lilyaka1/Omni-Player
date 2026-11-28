@@ -45,6 +45,12 @@ class Settings(BaseSettings):
     COVERS_SUBDIR: str = "covers"
     ROOM_COVERS_SUBDIR: str = "room-covers"
 
+    # Personal library only.  The command is executed without a shell in the
+    # user's download directory. It may contain {url} and {output_dir}
+    # placeholders; if {url} is omitted, the Deezer URL is appended.
+    DEEZER_DL_COMMAND: str = "deezer-dl"
+    DEEZER_DL_TIMEOUT_SECONDS: int = 900
+
     model_config = ConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import asyncio
 from pathlib import Path
 from dotenv import load_dotenv
 from contextlib import asynccontextmanager
@@ -30,6 +31,15 @@ static_dir.mkdir(parents=True, exist_ok=True)
 async def lifespan(app: FastAPI):
     logger.info("🚀 Starting Omni Player API")
     from app.playback.sync import sync_service
+
+    # Initialize spotDL before the first user search.  Its first client setup
+    # performs network/auth work and otherwise makes the initial search slow.
+    try:
+        from app.domains.tracks.service import _get_spotdl_client
+
+        await asyncio.to_thread(_get_spotdl_client)
+    except Exception:
+        logger.exception("Unable to prewarm Spotify client")
 
     sync_service.start()
     # Restore automatic advancement for rooms that already had queued tracks when

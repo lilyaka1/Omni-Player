@@ -107,11 +107,10 @@ async def add_to_library(
         # get raw metadata (no download)
         raw = await soundcloud_client.get_raw_track_info(url)
         avail = classify_soundcloud_metadata(raw)
-        if avail != AvailabilityStatus.FULL:
-            # Return friendly error to frontend
+        if avail == AvailabilityStatus.RESTRICTED:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Track not allowed for ingestion: {avail.value}",
+                detail="Track is protected or restricted by the source",
             )
     try:
         user_downloads_dir = str(_resolve_user_downloads_dir(current_user))
@@ -702,20 +701,27 @@ async def update_settings_endpoint(
 async def search_tracks(
     q: str = Query(..., min_length=1, alias="q"),
     source: str = Query("youtube"),
+    providers: Optional[str] = Query(None),
     limit: int = Query(20, ge=1, le=50),
     current_user: User = Depends(get_current_user),
 ):
     """Совместимый endpoint поиска треков для фронтенда (/api/player/search?q=...&source=...)."""
     try:
         source_normalized = (source or "youtube").strip().lower()
+        if providers:
+            selected = [p.strip().lower() for p in providers.split(',') if p.strip()]
+            grouped = await tracks_service.search_all(q, selected, limit=limit)
+            return {"results": [track for values in grouped.values() for track in values], "providers": grouped, "errors": {}}
         if source_normalized == "soundcloud":
             tracks = await tracks_service.search_soundcloud(q, limit=limit)
+        elif source_normalized == "deezer":
+            tracks = await tracks_service.search_deezer(q, limit=limit)
         elif source_normalized == "youtube":
             tracks = await tracks_service.search_youtube(q, limit=limit)
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Unsupported source. Use 'youtube' or 'soundcloud'.",
+                detail="Unsupported source. Use 'deezer', 'spotify', 'youtube', or 'soundcloud'.",
             )
         return {"results": tracks, "tracks": tracks}
     except HTTPException:
@@ -752,6 +758,23 @@ async def search_youtube_tracks(
     """Поиск треков на YouTube"""
     try:
         tracks = await tracks_service.search_youtube(query, limit=limit)
+        return {"tracks": tracks}
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Search failed: {str(e)}",
+        )
+
+
+@router.get("/search/deezer")
+async def search_deezer_tracks(
+    query: str,
+    limit: int = 10,
+    current_user: User = Depends(get_current_user),
+):
+    """Поиск треков в публичном каталоге Deezer."""
+    try:
+        tracks = await tracks_service.search_deezer(query, limit=limit)
         return {"tracks": tracks}
     except Exception as e:
         raise HTTPException(
