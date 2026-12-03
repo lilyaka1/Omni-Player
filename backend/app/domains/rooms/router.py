@@ -7,7 +7,7 @@ import json as json_lib
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Body
 from sqlalchemy.orm import Session
 from app.core.dependencies import get_db, get_current_user
-from app.database.models import User, RoomTrack, Room, Track, SourceEnum
+from app.database.models import User, RoomTrack, Room, Track, PlaybackSession, SourceEnum
 from app.domains.rooms.service import RoomService
 from app.domains.rooms.schemas import RoomCreate, RoomResponse, RoomUpdate, RoomDetailResponse, RoomUserResponse
 from app.domains.auth.service import AuthService
@@ -516,6 +516,23 @@ async def delete_room_track(
     if track.added_by_id != current_user.id and room.creator_id != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
+    session = db.query(PlaybackSession).filter(
+        PlaybackSession.room_id == room_id
+    ).first()
+    if (
+        room.now_playing_track_id == track_id
+        or (session and session.current_queue_item_id == track_id)
+    ):
+        from app.playback.controller import stop_playback
+        stop_playback(room_id)
+        db.expire_all()
+        track = db.query(RoomTrack).filter(
+            RoomTrack.room_id == room_id,
+            RoomTrack.id == track_id,
+        ).first()
+        if not track:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+
     db.delete(track)
     db.commit()
 
@@ -540,14 +557,11 @@ async def clear_room_tracks(
     if room.creator_id != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
+    from app.playback.controller import stop_playback
+    stop_playback(room_id)
+    db.expire_all()
     db.query(RoomTrack).filter(RoomTrack.room_id == room_id).delete(synchronize_session=False)
     db.commit()
-    try:
-        from app.playback.controller import stop_playback
-        stop_playback(room_id)
-    except Exception:
-        # controller unavailable — do not mutate playback state here
-        print(f"⚠️ [router] controller.stop_playback unavailable for room {room_id}")
 
     # Broadcast queue update to all WS clients
     await _broadcast_queue_update(room_id, db, current_user.id)

@@ -798,17 +798,8 @@ async def handle_reorder_queue(websocket: WebSocket, room_id: int, user, data: d
     def _db_queue():
         _db = SessionLocal()
         try:
-            tracks = (
-                _db.query(RoomTrack)
-                .filter(RoomTrack.room_id == room_id)
-                .order_by(RoomTrack.order, RoomTrack.id)
-                .all()
-            )
-            return [
-                {"id": t.id, "title": t.title, "artist": t.artist, "duration": t.duration or 0,
-                 "thumbnail": t.thumbnail or "", "genre": t.genre or ""}
-                for t in tracks
-            ]
+            room = _db.query(Room).filter(Room.id == room_id).first()
+            return get_room_state(_db, room)["queue"] if room else []
         finally:
             _db.close()
 

@@ -210,3 +210,117 @@ def test_replaying_current_played_track_requeues_following_tracks(
     assert test_room_track.queue_state == "playing"
     assert next_track.queue_state == "ready"
     assert session.playback_state == "playing"
+
+
+def test_clear_room_queue_stops_playback_before_deleting_items(
+    client,
+    db_session,
+    test_room,
+    test_room_track,
+    auth_headers,
+):
+    test_room.now_playing_track_id = test_room_track.id
+    test_room.is_playing = True
+    test_room_track.queue_state = "playing"
+    db_session.add(PlaybackSession(
+        room_id=test_room.id,
+        current_queue_item_id=test_room_track.id,
+        playback_state="playing",
+    ))
+    db_session.commit()
+
+    response = client.delete(
+        f"/rooms/{test_room.id}/tracks",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 204
+    assert db_session.query(RoomTrack).filter_by(room_id=test_room.id).count() == 0
+    db_session.refresh(test_room)
+    session = db_session.query(PlaybackSession).filter_by(room_id=test_room.id).first()
+    assert test_room.now_playing_track_id is None
+    assert test_room.is_playing is False
+    assert session.current_queue_item_id is None
+    assert session.playback_state == "stopped"
+
+
+def test_deleting_current_room_track_stops_playback(
+    client,
+    db_session,
+    test_room,
+    test_room_track,
+    auth_headers,
+):
+    test_room.now_playing_track_id = test_room_track.id
+    test_room.is_playing = True
+    test_room_track.queue_state = "playing"
+    db_session.add(PlaybackSession(
+        room_id=test_room.id,
+        current_queue_item_id=test_room_track.id,
+        playback_state="playing",
+    ))
+    db_session.commit()
+
+    response = client.delete(
+        f"/rooms/{test_room.id}/tracks/{test_room_track.id}",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 204
+    assert db_session.query(RoomTrack).filter_by(id=test_room_track.id).first() is None
+    db_session.refresh(test_room)
+    session = db_session.query(PlaybackSession).filter_by(room_id=test_room.id).first()
+    assert test_room.now_playing_track_id is None
+    assert session.current_queue_item_id is None
+    assert session.playback_state == "stopped"
+
+
+def test_reorder_broadcast_preserves_queue_playability_metadata(
+    client,
+    db_session,
+    test_room,
+    test_room_track,
+    user_token,
+):
+    next_track = RoomTrack(
+        room_id=test_room.id,
+        source="soundcloud",
+        source_track_id="reordered-track",
+        title="Reordered Track",
+        artist="Test Artist",
+        duration=120,
+        stream_url="",
+        order=2,
+        added_by_id=test_room.creator_id,
+        queue_state="ready",
+    )
+    db_session.add(next_track)
+    db_session.commit()
+    db_session.refresh(next_track)
+    track_ids = [next_track.id, test_room_track.id]
+
+    with client.websocket_connect(
+        f"/ws/rooms/{test_room.id}?token={user_token}"
+    ) as websocket:
+        websocket.send_json({
+            "type": "reorder_queue",
+            "order": track_ids,
+        })
+
+        reordered = None
+        for _ in range(8):
+            message = websocket.receive_json()
+            if message.get("type") == "queue_reordered":
+                reordered = message.get("data")
+                break
+
+    assert reordered is not None
+    assert [track["id"] for track in reordered["queue"]] == track_ids
+    assert all(
+        track["queue_state"] in {"ready", "playing"}
+        for track in reordered["queue"]
+    )
+    assert [track["source_track_id"] for track in reordered["queue"]] == [
+        "reordered-track",
+        test_room_track.source_track_id,
+    ]

@@ -250,6 +250,13 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
             }
             if (message.type === 'queue_updated' || message.type === 'queue_reordered') {
               if (Array.isArray(data.queue)) setQueue(data.queue.map(normalizeTrack));
+              if (Object.prototype.hasOwnProperty.call(data, 'current_track')) {
+                applySnapshot({
+                  current_track: data.current_track,
+                  is_playing: data.playback_session?.playback_state === 'playing',
+                  position: data.position || 0,
+                });
+              }
               if (
                 data.updated_by_user_id != null
                 && currentUserId != null
@@ -257,6 +264,9 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
               ) {
                 notifyTrackAction('roomQueueUpdated');
               }
+            }
+            if (message.type === 'playback_stopped') {
+              applySnapshot({ current_track: null, is_playing: false, position: 0 });
             }
             if (message.type === 'chat') setChatMessages((previous) => [...previous, data]);
             if (message.type === 'chat_history') setChatMessages(Array.isArray(data) ? data : data.messages || []);

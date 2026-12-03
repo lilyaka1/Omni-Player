@@ -52,8 +52,14 @@ class TestPlaybackController:
         result = controller.stop_playback(test_room.id)
 
         room = _refresh(db_session, test_room)
+        session = db_session.query(PlaybackSession).filter_by(room_id=test_room.id).first()
+        db_session.refresh(test_room_track)
         assert result is True
         assert room.now_playing_track_id is None
+        assert room.is_playing is False
+        assert session.current_queue_item_id is None
+        assert session.playback_state == "stopped"
+        assert test_room_track.queue_state == "ready"
 
     def test_stop_playback_missing_room_returns_false(self):
         assert controller.stop_playback(99999) is False

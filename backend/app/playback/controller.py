@@ -637,8 +637,34 @@ def stop_playback(room_id: int) -> bool:
                 return False
 
             prev_id = room.now_playing_track_id
+            session = (
+                db.query(PlaybackSession)
+                .filter(PlaybackSession.room_id == room_id)
+                .with_for_update()
+                .first()
+            )
+            current_id = (
+                session.current_queue_item_id if session else None
+            ) or prev_id
+            if current_id:
+                current = db.query(RoomTrack).filter(RoomTrack.id == current_id).first()
+                if current and current.queue_state == "playing":
+                    current.queue_state = "ready"
+
             room.now_playing_track_id = None
+            room.is_playing = False
+            room.playback_started_at = None
+            if session:
+                session.current_queue_item_id = None
+                session.playback_state = "stopped"
+                session.expected_end_at = None
+                session.playback_position = 0.0
+                session.generation = (session.generation or 0) + 1
+                session.updated_at = datetime.utcnow()
             db.commit()
+
+            from app.playback.timeline import timeline_manager
+            timeline_manager.stop(room_id)
 
             on_playback_event(room_id, "stopped", {
                 "prev_track_id": prev_id,

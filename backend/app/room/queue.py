@@ -59,6 +59,8 @@ def get_room_state(db, room) -> dict:
 
         queue.append({
             "id": r.id,
+            "source": r.source or "youtube",
+            "source_track_id": r.source_track_id or "",
             "title": r.title,
             "artist": r.artist,
             "duration": r.duration,
