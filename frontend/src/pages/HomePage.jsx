@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { getToken, clearToken } from '../utils/auth';
+import { authFetch, getToken, clearToken } from '../utils/auth';
 import { showToast } from '../utils/toast';
 import { escHtml, formatTime } from '../utils/format';
+import { getImageUrl } from '../utils/image';
 import { SkeletonRoomGrid } from '../components/Skeleton';
 import { useSwipe } from '../hooks/useSwipe';
 import Sidebar from '../components/Sidebar';
@@ -26,6 +27,11 @@ export default function HomePage() {
   const [page, setPage] = useState('home');
   const [rooms, setRooms] = useState([]);
   const [roomsLoading, setRoomsLoading] = useState(true);
+  const [publicPlaylists, setPublicPlaylists] = useState([]);
+  const [myPlaylists, setMyPlaylists] = useState([]);
+  const [playlistsLoading, setPlaylistsLoading] = useState(true);
+  const [myPlaylistsLoading, setMyPlaylistsLoading] = useState(false);
+  const [playlistSearch, setPlaylistSearch] = useState('');
   const [currentUser, setCurrentUser] = useState(null);
   const [myRooms, setMyRooms] = useState([]);
   const [roomSearch, setRoomSearch] = useState('');
@@ -41,7 +47,6 @@ export default function HomePage() {
   });
   const [coverUploading, setCoverUploading] = useState(false);
   const [createSubmitting, setCreateSubmitting] = useState(false);
-  const [selectedGenre, setSelectedGenre] = useState(null);
   const [searchSource, setSearchSource] = useState('youtube');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -57,6 +62,8 @@ export default function HomePage() {
   useEffect(() => {
     loadCurrentUser();
     loadRooms();
+    loadPublicPlaylists();
+    loadMyPlaylists();
 
     // Auto-refresh rooms every 5 seconds to update listener counts
     const interval = setInterval(loadRooms, 5000);
@@ -65,7 +72,7 @@ export default function HomePage() {
   }, []);
 
   // Swipe navigation (left = next page, right = previous page)
-  const pages = ['home', 'rooms', 'genres'];
+  const pages = ['home', 'rooms', 'playlists'];
   const currentPageIndex = pages.indexOf(page);
 
   useSwipe(
@@ -120,6 +127,39 @@ export default function HomePage() {
       showToast('Не удалось загрузить комнаты', 'error');
     } finally {
       setRoomsLoading(false);
+    }
+  }
+
+  async function loadPublicPlaylists() {
+    setPlaylistsLoading(true);
+    try {
+      const response = await fetch('/api/player/playlists/public');
+      if (!response.ok) throw new Error('playlists');
+      const data = await response.json();
+      setPublicPlaylists(data.items || []);
+    } catch {
+      showToast('Не удалось загрузить плейлисты', 'error');
+    } finally {
+      setPlaylistsLoading(false);
+    }
+  }
+
+  async function loadMyPlaylists() {
+    if (!token) {
+      setMyPlaylistsLoading(false);
+      return;
+    }
+
+    setMyPlaylistsLoading(true);
+    try {
+      const response = await authFetch('/api/player/playlists');
+      if (!response.ok) throw new Error(`Failed to load playlists (${response.status})`);
+      const data = await response.json();
+      setMyPlaylists(data.items || []);
+    } catch {
+      showToast('Не удалось загрузить ваши плейлисты', 'error');
+    } finally {
+      setMyPlaylistsLoading(false);
     }
   }
 
@@ -254,13 +294,25 @@ export default function HomePage() {
     return rooms.filter((r) => (r.name || '').toLowerCase().includes(roomSearch.toLowerCase()));
   }, [rooms, roomSearch]);
 
-  const genreRooms = useMemo(() => {
-    if (!selectedGenre) return [];
-    return rooms.filter((r) => {
-      const text = `${r.genre || ''} ${r.name || ''}`.toLowerCase();
-      return text.includes(selectedGenre.name.toLowerCase());
-    });
-  }, [rooms, selectedGenre]);
+  const playlistQuery = playlistSearch.trim().toLowerCase();
+  const filteredMyPlaylists = useMemo(() => {
+    if (!playlistQuery) return myPlaylists;
+    return myPlaylists.filter((playlist) => (
+      (playlist.name || '').toLowerCase().includes(playlistQuery)
+    ));
+  }, [myPlaylists, playlistQuery]);
+  const filteredPlaylists = useMemo(() => {
+    const query = playlistQuery;
+    const ownIds = new Set(myPlaylists.map((playlist) => playlist.id));
+    const catalog = publicPlaylists.filter((playlist) => !ownIds.has(playlist.id));
+    if (!query) return catalog;
+    return catalog.filter((playlist) => (
+      `${playlist.name || ''} ${playlist.owner_name || ''}`.toLowerCase().includes(query)
+    ));
+  }, [myPlaylists, publicPlaylists, playlistQuery]);
+  const topPlaylists = useMemo(() => (
+    publicPlaylists.filter((playlist) => playlist.track_count > 0).slice(0, 8)
+  ), [publicPlaylists]);
 
   const totalListeners = rooms.reduce((sum, room) => sum + (room.listener_count || 0), 0);
   const canCreate = !!currentUser && (currentUser.role === 'admin' || currentUser.can_create_rooms !== false);
@@ -327,6 +379,50 @@ export default function HomePage() {
                         </div>
                       </div>
                     </div>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 28 }}>
+                <div className="sec-header">
+                  <span className="sec-title">Популярные плейлисты</span>
+                  <button className="sec-link" onClick={() => setPage('playlists')}>Смотреть все →</button>
+                </div>
+                <div className="h-strip">
+                  {playlistsLoading && <div style={{ color: 'var(--text-muted)', padding: '20px 0' }}>Загружаем плейлисты…</div>}
+                  {!playlistsLoading && !topPlaylists.length && (
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.82rem', padding: '20px 0' }}>
+                      Публичных плейлистов пока нет
+                    </div>
+                  )}
+                  {!playlistsLoading && topPlaylists.map((playlist) => (
+                    <article
+                      className="glass glass-secondary"
+                      key={playlist.id}
+                      style={{ width: 176, flex: '0 0 176px', padding: 12, borderRadius: 12 }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/playlists/${playlist.id}`)}
+                        aria-label={`Открыть плейлист ${playlist.name}`}
+                        style={{ all: 'unset', cursor: 'pointer', display: 'block', width: '100%' }}
+                      >
+                        <span style={{ display: 'flex', width: '100%', aspectRatio: '1 / 1', borderRadius: 10, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', alignItems: 'center', justifyContent: 'center', marginBottom: 10 }}>
+                          {playlist.thumbnail
+                            ? <img src={getImageUrl(playlist.thumbnail)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                            : <i className="fa-solid fa-list-ul" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
+                        </span>
+                        <span style={{ display: 'block', fontWeight: 600, fontSize: '0.9rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {playlist.name}
+                        </span>
+                        <span style={{ display: 'block', fontSize: '0.76rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            Автор: {playlist.owner_name || 'Неизвестный автор'} · {playlist.track_count || 0} треков
+                        </span>
+                      </button>
+                      <button className="btn btn-sm" type="button" onClick={() => navigate(`/playlists/${playlist.id}`)} style={{ marginTop: 10 }}>
+                        <i className="fa-solid fa-pen-to-square" /> Управлять
+                      </button>
+                    </article>
                   ))}
                 </div>
               </div>
@@ -415,50 +511,121 @@ export default function HomePage() {
             </div>
           )}
 
-          {page === 'genres' && (
-            <div className="page-section active" key="genres">
-              <div className="page-header"><div><h2>Жанры</h2><p className="sub">Выбери своё настроение</p></div></div>
-              <div className="genres-grid">
-                {GENRES.map((g) => {
-                  const [c1, c2] = g.color.split(',');
-                  return (
-                    <button key={g.name} className="genre-chip" style={{ background: `linear-gradient(135deg, ${c1}, ${c2})` }} onClick={() => setSelectedGenre(g)}>
-                      <span>{g.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {!!selectedGenre && (
-                <div>
-                  <div className="sec-header">
-                    <span className="sec-title">Комнаты — {selectedGenre.name}</span>
-                    <button className="sec-link" onClick={() => setSelectedGenre(null)}>← Назад к жанрам</button>
-                  </div>
-                  <div className="rooms-grid">
-                    {!genreRooms.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-door-closed" /><p>Нет комнат в жанре «{selectedGenre.name}»</p></div>}
-                    {genreRooms.map((room) => (
-                      <div className="room-card glass glass-secondary" key={room.id} onClick={() => navigate(`/user?room_id=${room.id}`)}>
-                        <div className="room-artwork">
-                          {room.cover_url ? (
-                            <img src={room.cover_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                          ) : (
-                            <div className="artwork-placeholder"><i className="fa-solid fa-music" /></div>
-                          )}
-                          <div className="room-listeners-badge"><i className="fa-solid fa-headphones" /> {room.listener_count || 0}</div>
-                        </div>
-                        <div className="room-info">
-                          <div className="room-title">{room.name}</div>
-                          <div className="room-meta">
-                            <span className="room-genre">{room.genre || room.description || '—'}</span>
-                            <span className="room-privacy"><i className={`fa-solid ${(room.room_type || 'public') === 'public' ? 'fa-globe' : 'fa-lock'}`} style={{ fontSize: '.6rem' }} /></span>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
+          {page === 'playlists' && (
+            <div className="page-section active" key="playlists">
+              <div className="page-header">
+                <div><h2>Плейлисты</h2><p className="sub">Твои подборки и плейлисты сообщества</p></div>
+                <div className="header-actions">
+                  <div className="search-bar">
+                    <i className="fa-solid fa-magnifying-glass" />
+                    <input
+                      className="input"
+                      type="text"
+                      value={playlistSearch}
+                      onChange={(event) => setPlaylistSearch(event.target.value)}
+                      placeholder="Поиск плейлистов..."
+                    />
                   </div>
                 </div>
+              </div>
+
+              <section style={{ marginBottom: 28 }}>
+                <div className="sec-header">
+                  <span className="sec-title">Мои плейлисты</span>
+                  {token && (
+                    <button className="sec-link" onClick={() => navigate('/player')}>
+                      Создать в медиатеке →
+                    </button>
+                  )}
+                </div>
+                {!token && (
+                  <div className="empty-state">
+                    <i className="fa-solid fa-user-lock" />
+                    <p>Войдите, чтобы увидеть свои плейлисты</p>
+                  </div>
+                )}
+                {token && myPlaylistsLoading && (
+                  <div style={{ color: 'var(--text-muted)', padding: 16 }}>Загружаем ваши плейлисты…</div>
+                )}
+                {token && !myPlaylistsLoading && !filteredMyPlaylists.length && (
+                  <div className="empty-state">
+                    <i className="fa-solid fa-list-ul" />
+                    <p>{playlistQuery ? 'Ничего не найдено' : 'У вас пока нет плейлистов'}</p>
+                  </div>
+                )}
+                {token && !myPlaylistsLoading && !!filteredMyPlaylists.length && (
+                  <div className="rooms-grid">
+                    {filteredMyPlaylists.map((playlist) => (
+                      <article className="glass glass-secondary" key={playlist.id} style={{ padding: 12, borderRadius: 12 }}>
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/playlists/${playlist.id}`)}
+                          aria-label={`Открыть плейлист ${playlist.name}`}
+                          style={{ all: 'unset', cursor: 'pointer', display: 'block', width: '100%' }}
+                        >
+                          <span style={{ display: 'flex', width: '100%', aspectRatio: '1 / 1', borderRadius: 10, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', alignItems: 'center', justifyContent: 'center', marginBottom: 10 }}>
+                            {playlist.thumbnail
+                              ? <img src={getImageUrl(playlist.thumbnail)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                              : <i className="fa-solid fa-list-ul" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
+                          </span>
+                          <span style={{ display: 'block', fontWeight: 600, fontSize: '0.92rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {playlist.name}
+                          </span>
+                          <span style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                            Автор: {playlist.owner_name || 'вы'} · {playlist.is_public ? 'Публичный' : 'Приватный'} · {playlist.track_count || 0} треков
+                          </span>
+                        </button>
+                        <button className="btn btn-sm" type="button" onClick={() => navigate(`/playlists/${playlist.id}`)} style={{ marginTop: 10 }}>
+                          <i className="fa-solid fa-arrow-up-right-from-square" /> Открыть
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section>
+                <div className="sec-header">
+                  <span className="sec-title">Публичные плейлисты</span>
+                </div>
+              {playlistsLoading && <div style={{ color: 'var(--text-muted)', padding: 20 }}>Загружаем плейлисты…</div>}
+              {!playlistsLoading && !filteredPlaylists.length && (
+                <div className="empty-state">
+                  <i className="fa-solid fa-list-ul" />
+                  <p>{playlistSearch ? 'Ничего не найдено' : 'Публичных плейлистов, кроме ваших, пока нет'}</p>
+                </div>
               )}
+              {!playlistsLoading && !!filteredPlaylists.length && (
+                <div className="rooms-grid">
+                  {filteredPlaylists.map((playlist) => (
+                    <article className="glass glass-secondary" key={playlist.id} style={{ padding: 12, borderRadius: 12 }}>
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/playlists/${playlist.id}`)}
+                        aria-label={`Открыть плейлист ${playlist.name}`}
+                        style={{ all: 'unset', cursor: 'pointer', display: 'block', width: '100%' }}
+                      >
+                        <span style={{ display: 'flex', width: '100%', aspectRatio: '1 / 1', borderRadius: 10, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', alignItems: 'center', justifyContent: 'center', marginBottom: 10 }}>
+                          {playlist.thumbnail
+                            ? <img src={getImageUrl(playlist.thumbnail)} alt="" loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                            : <i className="fa-solid fa-list-ul" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
+                        </span>
+                        <span style={{ display: 'block', fontWeight: 600, fontSize: '0.92rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {playlist.name}
+                        </span>
+                        <span style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                          Автор: {playlist.owner_name || 'Неизвестный автор'} · {playlist.track_count || 0} треков
+                        </span>
+                      </button>
+                      <button className="btn btn-sm" type="button" onClick={() => navigate(`/playlists/${playlist.id}`)} style={{ marginTop: 10 }}>
+                        <i className="fa-solid fa-arrow-up-right-from-square" /> Открыть
+                      </button>
+                    </article>
+                  ))}
+                </div>
+              )}
+              </section>
+
             </div>
           )}
 

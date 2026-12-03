@@ -6,6 +6,7 @@ import HomePage from './pages/HomePage';
 import LibraryPage from './pages/LibraryPage';
 import LivePage from './pages/LivePage';
 import ProfilePage from './pages/ProfilePage';
+import PlaylistPage from './pages/PlaylistPage';
 import RoomPage from './pages/RoomPage';
 import LoginPage from './pages/LoginPage';
 import PersistentMiniPlayer from './components/PersistentMiniPlayer';
@@ -50,6 +51,7 @@ export default function App() {
         <Route path="/live" element={<LivePage />} />
         <Route path="/live.html" element={<LivePage />} />
         <Route path="/profile" element={<ProfilePage />} />
+        <Route path="/playlists/:playlistId" element={<PlaylistPage />} />
         <Route path="/user.html" element={<ProfilePage />} />
         <Route path="/user" element={<div />} />
         <Route path="/room" element={<div />} />

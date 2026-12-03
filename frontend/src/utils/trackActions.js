@@ -26,6 +26,7 @@ export const TRACK_ACTION_MESSAGES = Object.freeze({
   playbackNotFound: { type: 'error', message: 'Трек не найден' },
   playbackLoadError: { type: 'error', message: 'Не удалось загрузить трек' },
   playbackOffline: { type: 'error', message: 'Нет подключения к серверу' },
+  trackReady: { type: 'success', message: 'Трек «{title}» готов к воспроизведению' },
   playbackEmptyPlaylist: { type: 'warning', message: 'В плейлисте нет треков для воспроизведения' },
   playbackLoading: { type: 'info', message: 'Трек уже загружается' },
   playlistCreated: { type: 'success', message: 'Плейлист создан' },

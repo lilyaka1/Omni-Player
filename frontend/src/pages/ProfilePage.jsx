@@ -40,6 +40,7 @@ export default function ProfilePage() {
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [editingPlaylist, setEditingPlaylist] = useState(null);
   const [playlistName, setPlaylistName] = useState('');
+  const [playlistIsPublic, setPlaylistIsPublic] = useState(false);
   const [playlistBusy, setPlaylistBusy] = useState(false);
 
   const isOwnProfile = !!profile && !!me && profile.id === me.id;
@@ -106,7 +107,7 @@ export default function ProfilePage() {
       const response = await authFetch(`/api/player/playlists/${editingPlaylist.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name, is_public: playlistIsPublic }),
       });
       if (response.status === 409) {
         notifyTrackAction('playlistNameExists');
@@ -401,7 +402,7 @@ export default function ProfilePage() {
           <div className="profile-badges" style={{ marginBottom: 6 }}>
             {profile.role && <span className="badge glass-tertiary"><i className="fa-solid fa-shield-halved" /> {profile.role}</span>}
             <span className="badge glass-tertiary"><i className="fa-solid fa-heart" /> {profile.stats?.likes ?? likes.length}</span>
-            <span className="badge glass-tertiary"><i className="fa-solid fa-list-music" /> {profile.stats?.playlists ?? playlists.length}</span>
+            <span className="badge glass-tertiary"><i className="fa-solid fa-list-ul" /> {profile.stats?.playlists ?? playlists.length}</span>
           </div>
 
           <div className="profile-actions" style={{ flexWrap: 'wrap' }}>
@@ -430,7 +431,7 @@ export default function ProfilePage() {
               onClick={() => setTab('playlists')}
               style={{ flex: 1, outline: tab === 'playlists' ? '2px solid var(--accent, #6c63ff)' : 'none' }}
             >
-              <i className="fa-solid fa-list-music" /> Плейлисты <span className="badge glass-flat" style={{ marginLeft: 6 }}>{playlists.length}</span>
+              <i className="fa-solid fa-list-ul" /> Плейлисты <span className="badge glass-flat" style={{ marginLeft: 6 }}>{playlists.length}</span>
             </button>
           </div>
 
@@ -459,13 +460,13 @@ export default function ProfilePage() {
 
           {tab === 'playlists' && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 14 }}>
-              {!playlists.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-list-music" /><p>Плейлистов пока нет</p></div>}
+              {!playlists.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-list-ul" /><p>Плейлистов пока нет</p></div>}
               {playlists.map((p) => (
                 <div key={p.id} className="glass glass-tertiary" style={{ padding: 12, borderRadius: 12 }}>
                   <div style={{ width: '100%', aspectRatio: '1/1', borderRadius: 10, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', marginBottom: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     {p.thumbnail
                       ? <img src={getImageUrl(p.thumbnail)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                      : <i className="fa-solid fa-list-music" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
+                      : <i className="fa-solid fa-list-ul" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
                   </div>
                   <div style={{ fontWeight: 600, fontSize: '0.92rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {p.name}
@@ -486,7 +487,11 @@ export default function ProfilePage() {
                       <button
                         className="btn btn-sm"
                         type="button"
-                        onClick={() => { setEditingPlaylist(p); setPlaylistName(p.name || ''); }}
+                        onClick={() => {
+                          setEditingPlaylist(p);
+                          setPlaylistName(p.name || '');
+                          setPlaylistIsPublic(!!p.is_public);
+                        }}
                         aria-label={`Изменить плейлист ${p.name}`}
                       >
                         <i className="fa-solid fa-pen" /> Изменить
@@ -530,6 +535,14 @@ export default function ProfilePage() {
               style={{ marginBottom: 14 }}
               autoFocus
             />
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+              <input
+                type="checkbox"
+                checked={playlistIsPublic}
+                onChange={(event) => setPlaylistIsPublic(event.target.checked)}
+              />
+              Публичный плейлист — показывать в каталоге
+            </label>
             <div style={{ display: 'flex', gap: 10 }}>
               <button className="btn btn-accent w-full" disabled={playlistBusy} onClick={savePlaylist}>
                 {playlistBusy ? 'Сохраняем…' : 'Сохранить'}

@@ -1,7 +1,7 @@
 import { getImageUrl } from '../utils/image';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { authFetch, clearToken, getToken } from '../utils/auth';
+import { authFetch, getToken } from '../utils/auth';
 import { formatTime } from '../utils/format';
 import AudioManager from '../utils/AudioManager';
 import QueueStore from '../utils/QueueStore';
@@ -10,7 +10,6 @@ import { showToast } from '../utils/toast';
 import { notifyTrackAction } from '../utils/trackActions';
 
 // Импорт компонентов
-import PlayerControls from '../components/PlayerControls';
 import Lyrics from '../components/Lyrics';
 import EditTrackModal from '../components/EditTrackModal';
 import Sidebar from '../components/Sidebar';
@@ -52,10 +51,10 @@ import useSearch from '../hooks/useSearch';
 export default function LibraryPage() {
   const navigate = useNavigate();
   const token = getToken();
-  const [authState, setAuthState] = useState('checking');
 
   const {
     libraryTracks: rawLibraryTracks,
+    loading: libraryLoading,
     loadLibrary,
     uploadFiles: uploadFilesHook,
     addByUrl: addByUrlHook,
@@ -85,11 +84,18 @@ export default function LibraryPage() {
 
   // Плеер
   const [currentTrack, setCurrentTrack] = useState(
-    AudioManager.currentTrack || QueueStore.getCurrentTrack(),
+    (AudioManager.playbackSource === 'library' && AudioManager.currentTrack)
+      || QueueStore.getCurrentTrack(),
   );
-  const [isPlaying, setIsPlaying] = useState(AudioManager.isPlaying);
-  const [currentTime, setCurrentTime] = useState(AudioManager.getCurrentTime());
-  const [duration, setDuration] = useState(AudioManager.getDuration());
+  const [isPlaying, setIsPlaying] = useState(
+    AudioManager.playbackSource === 'library' && AudioManager.isPlaying,
+  );
+  const [currentTime, setCurrentTime] = useState(
+    AudioManager.playbackSource === 'library' ? AudioManager.getCurrentTime() : 0,
+  );
+  const [duration, setDuration] = useState(
+    AudioManager.playbackSource === 'library' ? AudioManager.getDuration() : 0,
+  );
   const [volume, setVolume] = useState(AudioManager.getVolume());
   const [shuffle, setShuffle] = useState(QueueStore.isShuffle());
   const [repeatMode, setRepeatMode] = useState(QueueStore.getRepeatMode());
@@ -110,6 +116,12 @@ export default function LibraryPage() {
   const [playlistToAdd, setPlaylistToAdd] = useState('');
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false);
   const [playlistName, setPlaylistName] = useState('');
+  const [playlistDescription, setPlaylistDescription] = useState('');
+  const [playlistIsPublic, setPlaylistIsPublic] = useState(false);
+  const [playlistTrackIds, setPlaylistTrackIds] = useState([]);
+  const [playlistTrackSearch, setPlaylistTrackSearch] = useState('');
+  const [playlistCoverFile, setPlaylistCoverFile] = useState(null);
+  const [playlistCoverPreview, setPlaylistCoverPreview] = useState('');
   const [playlistBusy, setPlaylistBusy] = useState(false);
   const [favoriteOverrides, setFavoriteOverrides] = useState({});
   const playbackIntentRef = useRef(null);
@@ -119,35 +131,16 @@ export default function LibraryPage() {
   const [coverUploading, setCoverUploading] = useState(false);
 
   const totalCount = useMemo(() => libraryTracks.length, [libraryTracks]);
+  const playlistCandidates = useMemo(() => {
+    const query = playlistTrackSearch.trim().toLowerCase();
+    return libraryTracks.filter((track) => (
+      !query
+      || `${track.title || ''} ${track.artist || ''}`.toLowerCase().includes(query)
+    ));
+  }, [libraryTracks, playlistTrackSearch]);
 
-  // Проверка авторизации
   useEffect(() => {
-    if (!token) {
-      setAuthState('unauthorized');
-      return;
-    }
-    let cancelled = false;
-
-    async function validateAuth() {
-      try {
-        const res = await fetch('/auth/me', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) throw new Error('unauthorized');
-        if (cancelled) return;
-        setAuthState('authorized');
-        loadLibrary();
-      } catch {
-        if (cancelled) return;
-        clearToken();
-        setAuthState('unauthorized');
-      }
-    }
-
-    validateAuth();
-    return () => {
-      cancelled = true;
-    };
+    if (token) loadLibrary();
   }, [token, loadLibrary]);
 
   useEffect(() => {
@@ -167,15 +160,29 @@ export default function LibraryPage() {
     };
   }, [token]);
 
+  useEffect(() => {
+    if (!playlistCoverFile) {
+      setPlaylistCoverPreview('');
+      return undefined;
+    }
+    const previewUrl = URL.createObjectURL(playlistCoverFile);
+    setPlaylistCoverPreview(previewUrl);
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [playlistCoverFile]);
+
   // AudioManager события
   useEffect(() => {
     const onLoadedMetadata = ({ duration: dur }) => {
+      if (AudioManager.playbackSource !== 'library') return;
       setDuration(Number.isFinite(dur) ? dur : 0);
     };
+    const onVolumeChange = ({ volume: nextVolume }) => setVolume(nextVolume);
     const onTimeUpdate = ({ currentTime: time }) => {
+      if (AudioManager.playbackSource !== 'library') return;
       setCurrentTime(time || 0);
     };
     const onEnded = () => {
+      if (AudioManager.playbackSource !== 'library') return;
       if (repeatMode === 'one') {
         AudioManager.seek(0);
         AudioManager.play();
@@ -184,11 +191,13 @@ export default function LibraryPage() {
       playNext();
     };
     const onError = () => {
+      if (AudioManager.playbackSource !== 'library') return;
       setIsPlaying(false);
       playbackIntentRef.current = null;
       notifyTrackAction(navigator.onLine ? 'playbackLoadError' : 'playbackOffline');
     };
     const onPlay = () => {
+      if (AudioManager.playbackSource !== 'library') return;
       setIsPlaying(true);
       const intent = playbackIntentRef.current;
       if (intent === 'resume') notifyTrackAction('playbackResumed');
@@ -196,12 +205,14 @@ export default function LibraryPage() {
       playbackIntentRef.current = null;
     };
     const onPause = () => {
+      if (AudioManager.playbackSource !== 'library') return;
       setIsPlaying(false);
       if (playbackIntentRef.current === 'pause') notifyTrackAction('playbackPaused');
       if (playbackIntentRef.current === 'pause') playbackIntentRef.current = null;
     };
 
     AudioManager.on('loadedmetadata', onLoadedMetadata);
+    AudioManager.on('volumechange', onVolumeChange);
     AudioManager.on('timeupdate', onTimeUpdate);
     AudioManager.on('ended', onEnded);
     AudioManager.on('error', onError);
@@ -210,6 +221,7 @@ export default function LibraryPage() {
 
     return () => {
       AudioManager.off('loadedmetadata', onLoadedMetadata);
+      AudioManager.off('volumechange', onVolumeChange);
       AudioManager.off('timeupdate', onTimeUpdate);
       AudioManager.off('ended', onEnded);
       AudioManager.off('error', onError);
@@ -247,14 +259,17 @@ export default function LibraryPage() {
 
   // Загрузка трека в AudioManager
   useEffect(() => {
+    if (AudioManager.playbackSource === 'room') return;
+
     const shouldLoad = currentTrack?.playUrl && isCurrentTrackReady;
     if (shouldLoad) {
-      const alreadyLoaded = AudioManager.currentTrack?.id === currentTrack.id
+      const alreadyLoaded = AudioManager.playbackSource === 'library'
+        && AudioManager.currentTrack?.id === currentTrack.id
         && AudioManager.currentTrack?.playUrl === currentTrack.playUrl;
       if (!alreadyLoaded) AudioManager.loadTrack(currentTrack);
       setDuration(AudioManager.getDuration() || Number(currentTrack.duration) || 0);
     } else {
-      AudioManager.loadTrack(null);
+      if (AudioManager.playbackSource === 'library') AudioManager.loadTrack(null);
       setCurrentTime(0);
       setDuration(0);
       setIsPlaying(false);
@@ -265,10 +280,14 @@ export default function LibraryPage() {
   useEffect(() => {
     if (!currentTrack?.playUrl || !isCurrentTrackReady) return;
     if (isPlaying) {
+      const alreadyLoaded = AudioManager.playbackSource === 'library'
+        && AudioManager.currentTrack?.id === currentTrack.id
+        && AudioManager.currentTrack?.playUrl === currentTrack.playUrl;
+      if (!alreadyLoaded) AudioManager.loadTrack(currentTrack);
       AudioManager.play().then((started) => {
         if (!started) setIsPlaying(false);
       });
-    } else {
+    } else if (AudioManager.playbackSource === 'library') {
       AudioManager.pause();
     }
   }, [isPlaying, currentTrack?.playUrl, currentTrack?.status]);
@@ -354,13 +373,23 @@ export default function LibraryPage() {
       notifyTrackAction('playbackUnavailable');
       return;
     }
-    if (AudioManager.currentTrack?.id === track.id && AudioManager.isPlaying) {
+    if (
+      AudioManager.playbackSource === 'library'
+      && AudioManager.currentTrack?.id === track.id
+      && AudioManager.isPlaying
+    ) {
       notifyTrackAction('playbackAlreadyPlaying');
       return;
     }
-    playbackIntentRef.current = AudioManager.currentTrack?.id === track.id && AudioManager.getCurrentTime() > 0
+    playbackIntentRef.current = AudioManager.playbackSource === 'library'
+      && AudioManager.currentTrack?.id === track.id
+      && AudioManager.getCurrentTime() > 0
       ? 'resume'
       : 'start';
+    const alreadyLoaded = AudioManager.playbackSource === 'library'
+      && AudioManager.currentTrack?.id === track.id
+      && AudioManager.currentTrack?.playUrl === track.playUrl;
+    if (!alreadyLoaded) AudioManager.loadTrack(track);
     QueueStore.setCurrentIndex(index);
     setIsPlaying(true);
   }
@@ -377,6 +406,7 @@ export default function LibraryPage() {
       return;
     }
     if (nextTrack) {
+      AudioManager.loadTrack(nextTrack);
       playbackIntentRef.current = 'start';
       setIsPlaying(true);
     } else {
@@ -392,6 +422,7 @@ export default function LibraryPage() {
     }
     const prevTrack = QueueStore.previous();
     if (prevTrack) {
+      AudioManager.loadTrack(prevTrack);
       playbackIntentRef.current = 'start';
       setIsPlaying(true);
     } else {
@@ -416,7 +447,13 @@ export default function LibraryPage() {
       playbackIntentRef.current = null;
       return;
     }
-    playbackIntentRef.current = AudioManager.currentTrack?.id === currentTrack.id && AudioManager.getCurrentTime() > 0
+    const alreadyLoaded = AudioManager.playbackSource === 'library'
+      && AudioManager.currentTrack?.id === currentTrack.id
+      && AudioManager.currentTrack?.playUrl === currentTrack.playUrl;
+    if (!alreadyLoaded) AudioManager.loadTrack(currentTrack);
+    playbackIntentRef.current = AudioManager.playbackSource === 'library'
+      && AudioManager.currentTrack?.id === currentTrack.id
+      && AudioManager.getCurrentTime() > 0
       ? 'resume'
       : 'start';
     setIsPlaying(true);
@@ -426,22 +463,6 @@ export default function LibraryPage() {
     const nextTime = Math.max(0, Math.min(Number(value) || 0, duration || 0));
     AudioManager.seek(nextTime);
     setCurrentTime(nextTime);
-  }
-
-  function handleVolumeChange(value) {
-    const v = Number(value);
-    setVolume(v);
-    AudioManager.setVolume(v);
-  }
-
-  function handleShuffleToggle() {
-    QueueStore.setShuffle(!shuffle);
-  }
-
-  function handleRepeatToggle() {
-    const modes = ['off', 'one', 'all'];
-    const next = modes[(modes.indexOf(repeatMode) + 1) % modes.length];
-    QueueStore.setRepeatMode(next);
   }
 
   // --- Библиотека / Очередь ---
@@ -522,35 +543,112 @@ export default function LibraryPage() {
     }
   }
 
+  function startPlaylistCreation() {
+    setPlaylistName('');
+    setPlaylistDescription('');
+    setPlaylistIsPublic(false);
+    setPlaylistTrackIds([]);
+    setPlaylistTrackSearch('');
+    setPlaylistCoverFile(null);
+    setShowCreatePlaylist(true);
+  }
+
+  function togglePlaylistTrack(trackId) {
+    setPlaylistTrackIds((current) => (
+      current.includes(trackId)
+        ? current.filter((id) => id !== trackId)
+        : [...current, trackId]
+    ));
+  }
+
+  function handlePlaylistCoverChange(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const extension = file.name.toLowerCase().split('.').pop();
+    if (!['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(extension)) {
+      showToast('Выберите изображение JPG, PNG, WebP или GIF', 'warning');
+      event.target.value = '';
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('Размер обложки не должен превышать 5 МБ', 'warning');
+      event.target.value = '';
+      return;
+    }
+    setPlaylistCoverFile(file);
+  }
+
   async function handleCreatePlaylist() {
     const name = playlistName.trim();
     if (!name) {
       notifyTrackAction('playlistNameEmpty');
       return;
     }
+    const openNewPlaylist = !playlistTrack;
     setPlaylistBusy(true);
     try {
       const response = await authFetch('/api/player/playlists', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({
+          name,
+          description: playlistDescription.trim(),
+          is_public: playlistIsPublic,
+          track_ids: playlistTrackIds,
+        }),
       });
       if (response.status === 409) {
         notifyTrackAction('playlistNameExists');
         return;
       }
       if (!response.ok) {
-        notifyTrackAction('playlistError');
+        const error = await response.json().catch(() => ({}));
+        showToast(
+          error.detail || `Не удалось создать плейлист (HTTP ${response.status})`,
+          'error',
+        );
         return;
       }
-      const playlist = await response.json();
+      let playlist = await response.json();
+      if (playlistCoverFile) {
+        const formData = new FormData();
+        formData.append('file', playlistCoverFile);
+        try {
+          const coverResponse = await authFetch(`/api/player/playlists/${playlist.id}/cover`, {
+            method: 'POST',
+            body: formData,
+          });
+          if (coverResponse.ok) {
+            const coverResult = await coverResponse.json();
+            playlist = { ...playlist, ...coverResult.playlist };
+          } else {
+            const coverError = await coverResponse.json().catch(() => ({}));
+            showToast(
+              coverError.detail || 'Плейлист создан, но обложку загрузить не удалось',
+              'error',
+            );
+          }
+        } catch {
+          showToast('Плейлист создан, но обложку загрузить не удалось', 'error');
+        }
+      }
       setPlaylists((current) => [playlist, ...current]);
       setPlaylistToAdd(String(playlist.id));
       setPlaylistName('');
+      setPlaylistDescription('');
+      setPlaylistIsPublic(false);
+      setPlaylistTrackIds([]);
+      setPlaylistTrackSearch('');
+      setPlaylistCoverFile(null);
       setShowCreatePlaylist(false);
       notifyTrackAction('playlistCreated');
-    } catch {
-      notifyTrackAction('playbackOffline');
+      if (openNewPlaylist) navigate(`/playlists/${playlist.id}`);
+    } catch (error) {
+      if (error?.message === 'Unauthorized') {
+        showToast('Войдите в аккаунт, чтобы создать плейлист', 'error');
+      } else {
+        notifyTrackAction('playbackOffline');
+      }
     } finally {
       setPlaylistBusy(false);
     }
@@ -756,28 +854,7 @@ export default function LibraryPage() {
   }
 
   // --- Рендер ---
-  if (authState === 'checking') {
-    return (
-      <div className="auth-page-wrap">
-        <div className="auth-card glass glass-primary" style={{ maxWidth: 520 }}>
-          <div className="auth-head">
-            <div className="auth-brand">
-              <div className="auth-logo"><i className="fa-solid fa-circle-play" /></div>
-              <div>
-                <h1>Omni Player</h1>
-                <p>Проверяем доступ...</p>
-              </div>
-            </div>
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'center', padding: '18px 0 8px' }}>
-            <div className="spinner" style={{ width: 30, height: 30, borderWidth: 3 }} />
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (authState === 'unauthorized') {
+  if (!token) {
     return (
       <div className="auth-page-wrap">
         <div className="auth-card glass glass-primary" style={{ maxWidth: 520 }}>
@@ -823,8 +900,8 @@ export default function LibraryPage() {
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <label className="btn" htmlFor="localFileInput"><i className="fa-solid fa-file-audio" /> Загрузить файл</label>
               <button className="btn" onClick={() => setShowAddUrlModal(true)}><i className="fa-solid fa-plus" /> Добавить по ссылке</button>
-              <button className="btn" onClick={() => { setPlaylistName(''); setShowCreatePlaylist(true); }}>
-                <i className="fa-solid fa-list-music" /> Создать плейлист
+              <button className="btn" onClick={startPlaylistCreation}>
+                <i className="fa-solid fa-list-ul" /> Создать плейлист
               </button>
               <button
                 className={`btn${showLyrics ? ' btn-accent' : ''}`}
@@ -837,23 +914,6 @@ export default function LibraryPage() {
               </button>
             </div>
           </div>
-
-          <PlayerControls
-            currentTrack={currentTrack}
-            isPlaying={isPlaying}
-            currentTime={currentTime}
-            duration={duration}
-            volume={volume}
-            shuffle={shuffle}
-            repeatMode={repeatMode}
-            onTogglePlay={togglePlay}
-            onNext={playNext}
-            onPrev={playPrev}
-            onSeek={seekTo}
-            onVolumeChange={handleVolumeChange}
-            onToggleShuffle={handleShuffleToggle}
-            onToggleRepeat={handleRepeatToggle}
-          />
 
           {showLyrics && (
             <Lyrics
@@ -912,7 +972,7 @@ export default function LibraryPage() {
               <span className="badge glass-flat" style={{ marginLeft: 8 }}>{totalCount}</span>
             </button>
             <button className={`library-tab ${activeTab === 'queue' ? 'active' : ''}`} onClick={() => setActiveTab('queue')}>
-              <i className="fa-solid fa-list-music" /> Очередь
+              <i className="fa-solid fa-list-ul" /> Очередь
               <span className="badge glass-flat" style={{ marginLeft: 8 }}>{queueTracks.length}</span>
             </button>
           </div>
@@ -928,7 +988,12 @@ export default function LibraryPage() {
                 </div>
               </div>
               <div className="track-list player-queue-list" id="libraryList">
-                {!libraryTracks.length && <div className="empty-state"><i className="fa-solid fa-music" /><p>Библиотека пуста</p></div>}
+                {!libraryTracks.length && libraryLoading && (
+                  <div className="empty-state"><div className="spinner" /><p>Загружаем медиатеку…</p></div>
+                )}
+                {!libraryTracks.length && !libraryLoading && (
+                  <div className="empty-state"><i className="fa-solid fa-music" /><p>Библиотека пуста</p></div>
+                )}
                 {libraryTracks.map((track) => (
                   <div className={`track-item player-queue-item ${currentTrack?.id === track.id ? 'active' : ''}`} key={track.id}>
                     <div className="track-thumb">
@@ -974,7 +1039,7 @@ export default function LibraryPage() {
                         }}
                         title="Добавить в плейлист"
                       >
-                        <i className="fa-solid fa-list-music" />
+                        <i className="fa-solid fa-list-ul" />
                       </button>
                       <button className="track-act-btn" onClick={() => handleEditTrack(track)} title="Редактировать"><i className="fa-solid fa-pen" /></button>
                       {track.canRedownload && (
@@ -993,7 +1058,7 @@ export default function LibraryPage() {
           {activeTab === 'queue' && (
             <div className="section-panel glass glass-secondary">
               <div className="section-panel-header">
-                <div className="section-panel-title"><i className="fa-solid fa-list-music" /> Очередь</div>
+                <div className="section-panel-title"><i className="fa-solid fa-list-ul" /> Очередь</div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button className="btn btn-sm" onClick={handleClearQueue} disabled={!queueTracks.length}><i className="fa-solid fa-trash" /> Очистить</button>
                 </div>
@@ -1083,7 +1148,7 @@ export default function LibraryPage() {
             {!playlists.length ? (
               <>
                 <p className="text-sm text-muted" style={{ marginBottom: 16 }}>Сначала создайте плейлист.</p>
-                <button className="btn btn-accent w-full" onClick={() => { setPlaylistName(''); setShowCreatePlaylist(true); }}>
+                <button className="btn btn-accent w-full" onClick={startPlaylistCreation}>
                   Создать плейлист
                 </button>
               </>
@@ -1112,7 +1177,13 @@ export default function LibraryPage() {
             if (event.target === event.currentTarget && !playlistBusy) setShowCreatePlaylist(false);
           }}
         >
-          <div className="glass glass-primary modal" role="dialog" aria-modal="true" aria-labelledby="create-playlist-title">
+          <div
+            className="glass glass-primary modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-playlist-title"
+            style={{ maxHeight: '90vh', overflowY: 'auto' }}
+          >
             <h3 id="create-playlist-title" style={{ marginBottom: 16, fontSize: '1rem', fontWeight: 700 }}>Новый плейлист</h3>
             <input
               className="input"
@@ -1124,6 +1195,96 @@ export default function LibraryPage() {
               style={{ marginBottom: 14 }}
               autoFocus
             />
+            <textarea
+              className="input"
+              rows={3}
+              maxLength={500}
+              value={playlistDescription}
+              onChange={(event) => setPlaylistDescription(event.target.value)}
+              placeholder="Описание (необязательно)"
+              style={{ resize: 'vertical', marginBottom: 14 }}
+            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+              <div style={{ width: 76, height: 76, flex: '0 0 76px', overflow: 'hidden', borderRadius: 10, background: 'rgba(255,255,255,0.06)', display: 'grid', placeItems: 'center' }}>
+                {playlistCoverPreview
+                  ? <img src={playlistCoverPreview} alt="Предпросмотр обложки" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  : <i className="fa-solid fa-image" style={{ opacity: 0.6 }} />}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <label className="btn" style={{ cursor: 'pointer' }}>
+                  <i className="fa-solid fa-upload" /> {playlistCoverFile ? 'Заменить обложку' : 'Выбрать обложку'}
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={handlePlaylistCoverChange}
+                    style={{ display: 'none' }}
+                  />
+                </label>
+                {playlistCoverFile && (
+                  <button className="btn" type="button" onClick={() => setPlaylistCoverFile(null)}>
+                    Убрать
+                  </button>
+                )}
+              </div>
+            </div>
+            <div style={{ marginBottom: 16 }}>
+              <div className="sec-header">
+                <span className="sec-title">Треки · выбрано {playlistTrackIds.length}</span>
+              </div>
+              <div className="search-bar" style={{ marginBottom: 10 }}>
+                <i className="fa-solid fa-magnifying-glass" />
+                <input
+                  className="input"
+                  value={playlistTrackSearch}
+                  onChange={(event) => setPlaylistTrackSearch(event.target.value)}
+                  placeholder="Найти трек или исполнителя"
+                />
+              </div>
+              {libraryLoading && <div className="text-sm text-muted">Загружаем медиатеку…</div>}
+              {!libraryLoading && !libraryTracks.length && (
+                <div className="text-sm text-muted">Сначала добавьте треки в медиатеку.</div>
+              )}
+              {!libraryLoading && !!libraryTracks.length && !playlistCandidates.length && (
+                <div className="text-sm text-muted">Подходящих треков не найдено.</div>
+              )}
+              {!libraryLoading && !!playlistCandidates.length && (
+                <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid var(--glass-border)', borderRadius: 10 }}>
+                  {playlistCandidates.map((track) => (
+                    <label
+                      className="track-item"
+                      key={track.id}
+                      style={{ cursor: playlistBusy ? 'default' : 'pointer', padding: '8px 10px' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={playlistTrackIds.includes(track.id)}
+                        disabled={playlistBusy}
+                        onChange={() => togglePlaylistTrack(track.id)}
+                      />
+                      <div className="track-thumb">
+                        {track.thumbnail
+                          ? <img src={getImageUrl(track.thumbnail)} alt="" loading="lazy" />
+                          : <i className="fa-solid fa-music" />}
+                      </div>
+                      <div className="track-item-body">
+                        <div className="track-item-title">{track.title || 'Без названия'}</div>
+                        <div className="track-item-meta">
+                          {track.artist || '—'}{track.duration ? ` · ${formatTime(track.duration)}` : ''}
+                        </div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+              <input
+                type="checkbox"
+                checked={playlistIsPublic}
+                onChange={(event) => setPlaylistIsPublic(event.target.checked)}
+              />
+              Публичный плейлист — показывать в каталоге
+            </label>
             <div style={{ display: 'flex', gap: 10 }}>
               <button className="btn btn-accent w-full" disabled={playlistBusy} onClick={handleCreatePlaylist}>
                 {playlistBusy ? 'Создаём…' : 'Создать'}

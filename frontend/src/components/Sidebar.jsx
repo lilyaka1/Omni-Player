@@ -72,7 +72,7 @@ export default function Sidebar({ activePage, onPageChange }) {
     home: '/',
     search: '/',
     rooms: '/',
-    genres: '/',
+    playlists: '/',
     profile: '/profile',
     player: '/player',
     live: '/live',
@@ -120,8 +120,8 @@ export default function Sidebar({ activePage, onPageChange }) {
             <i className="fa-solid fa-door-open" /> Комнаты
             {rooms.length > 0 && <span className="count-badge glass-flat">{rooms.length}</span>}
           </button>
-          <button className={`nav-item ${activePage === 'genres' ? 'active' : ''}`} onClick={() => handleNav('genres')}>
-            <i className="fa-solid fa-layer-group" /> Жанры
+          <button className={`nav-item ${activePage === 'playlists' ? 'active' : ''}`} onClick={() => handleNav('playlists')}>
+            <i className="fa-solid fa-list-ul" /> Плейлисты
           </button>
           <button className={`nav-item ${activePage === 'player' ? 'active' : ''}`} onClick={() => handleNav('player')}>
             <i className="fa-solid fa-bookmark" /> Моя медиотека

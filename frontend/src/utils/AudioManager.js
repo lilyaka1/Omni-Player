@@ -12,6 +12,7 @@ class AudioManager {
     this.audio.preload = 'metadata';
     this.listeners = new Map();
     this.currentTrack = null;
+    this.playbackSource = null;
     this.isPlaying = false;
     this._playRequestId = 0;
     this.volume = 0.85;
@@ -79,14 +80,44 @@ class AudioManager {
       this.audio.removeAttribute('src');
       this.audio.load();
       this.currentTrack = null;
+      this.playbackSource = null;
       this._emit('trackchange', { track: null });
       return;
     }
 
     this.currentTrack = track;
+    this.playbackSource = 'library';
     this.audio.src = track.playUrl;
     this.audio.load();
     this._emit('trackchange', { track });
+  }
+
+  loadRoomTrack(track, playUrl) {
+    if (!track || !playUrl) {
+      this.clearRoomTrack();
+      return;
+    }
+
+    this._playRequestId += 1;
+    this.audio.pause();
+    this.currentTrack = { ...track, playUrl };
+    this.playbackSource = 'room';
+    this.audio.src = playUrl;
+    this.audio.load();
+    this._emit('trackchange', { track: this.currentTrack });
+  }
+
+  clearRoomTrack() {
+    if (this.playbackSource !== 'room') return false;
+
+    this._playRequestId += 1;
+    this.audio.pause();
+    this.audio.removeAttribute('src');
+    this.audio.load();
+    this.currentTrack = null;
+    this.playbackSource = null;
+    this._emit('trackchange', { track: null });
+    return true;
   }
 
   async play() {
@@ -186,6 +217,8 @@ class AudioManager {
   destroy() {
     this.audio.pause();
     this.audio.removeAttribute('src');
+    this.currentTrack = null;
+    this.playbackSource = null;
     this.listeners.clear();
     AudioManager.instance = null;
   }

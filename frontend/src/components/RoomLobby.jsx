@@ -192,7 +192,7 @@ export default function RoomLobby({ roomId, onJoin, onBack }) {
                 <i className="fa-solid fa-user-group" /> {data.user_count || 0}/{data.max_users || 50}
               </span>
               <span className="badge glass-tertiary">
-                <i className="fa-solid fa-list-music" /> {data.track_count || 0} треков
+                <i className="fa-solid fa-list-ul" /> {data.track_count || 0} треков
               </span>
               {data.is_playing && (
                 <span className="badge glass-tertiary">

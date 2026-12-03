@@ -1,20 +1,39 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import useTrackStatus from '../hooks/useTrackStatus';
+import { notifyTrackAction } from '../utils/trackActions';
 
 const STATUS_LABELS = {
   queued: 'В очереди',
   downloading: 'Скачивание…',
   processing: 'Обработка…',
-  ready: 'Готово',
   failed: 'Ошибка',
 };
 
-export default function TrackStatus({ trackId, initialStatus = null, initialProgress = null }) {
+export default function TrackStatus({
+  trackId,
+  initialStatus = null,
+  initialProgress = null,
+  notifyOnReady = false,
+  title,
+}) {
   const { status, progress } = useTrackStatus(trackId);
   const s = status ?? initialStatus;
   const p = progress ?? initialProgress;
+  const previousStatusRef = useRef({ trackId, status: initialStatus });
 
-  if (!s) return null;
+  useEffect(() => {
+    let previous = previousStatusRef.current;
+    if (previous.trackId !== trackId) {
+      previousStatusRef.current = { trackId, status: initialStatus };
+      return;
+    }
+    if (notifyOnReady && s === 'ready' && previous.status && previous.status !== 'ready') {
+      notifyTrackAction('trackReady', { title: title || 'Трек' });
+    }
+    previousStatusRef.current = { trackId, status: s ?? initialStatus };
+  }, [trackId, initialStatus, notifyOnReady, s, title]);
+
+  if (!s || s === 'ready') return null;
 
   return (
     <div className={`track-status status-${s}`} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

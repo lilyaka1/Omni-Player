@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import RoomLobby from '../components/RoomLobby';
 import Equalizer from '../components/Equalizer';
+import AudioManager from '../utils/AudioManager';
 import { getToken } from '../utils/auth';
 import { createRoomWebSocket } from '../utils/roomWebSocket';
 import { clearRoomPlayback, updateRoomPlayback } from '../utils/roomPlaybackStore';
@@ -51,7 +52,8 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
   const [chatText, setChatText] = useState('');
   const [connected, setConnected] = useState(false);
   const wsRef = useRef(null);
-  const audioRef = useRef(null);
+  const audioRef = useRef(AudioManager.audio);
+  const roomOutputClaimedRef = useRef(false);
   const currentTrackIdRef = useRef(null);
   const previousRoomIdRef = useRef(roomId);
   const playbackRateResetRef = useRef(null);
@@ -72,7 +74,8 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
 
   useEffect(() => {
     if (token || !joined) return;
-    audioRef.current?.pause();
+    roomOutputClaimedRef.current = false;
+    AudioManager.clearRoomTrack();
     clearRoomPlayback(roomId);
     setJoined(false);
     setCurrentTrack(null);
@@ -91,12 +94,20 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
     setIsPlaying(false);
     setPosition(0);
     setIsListening(true);
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.removeAttribute('src');
-      audioRef.current.load();
-    }
+    roomOutputClaimedRef.current = true;
+    AudioManager.clearRoomTrack();
   }, [roomId]);
+
+  useEffect(() => {
+    const onTrackChange = () => {
+      if (AudioManager.playbackSource === 'room' || !roomOutputClaimedRef.current) return;
+      roomOutputClaimedRef.current = false;
+      setIsListening(false);
+    };
+
+    AudioManager.on('trackchange', onTrackChange);
+    return () => AudioManager.off('trackchange', onTrackChange);
+  }, []);
 
   async function loadRoom() {
     const response = await fetch(`/rooms/${roomId}`);
@@ -202,7 +213,8 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
             if (message.type === 'room_closed') {
               roomClosedRef.current = true;
               notifyTrackAction('roomClosed');
-              audioRef.current?.pause();
+              roomOutputClaimedRef.current = false;
+              AudioManager.clearRoomTrack();
               clearRoomPlayback(roomId);
               setJoined(false);
               onEndSessionRef.current?.();
@@ -290,31 +302,21 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
   }, [joined, roomId, token, navigate]);
 
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
     if (playbackRoomId !== roomId) {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      AudioManager.clearRoomTrack();
       return;
     }
     if (!currentTrack) {
       currentTrackIdRef.current = null;
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      AudioManager.clearRoomTrack();
       return;
     }
-    if (!isListening) {
-      audio.pause();
-      if (currentTrackIdRef.current !== null || audio.hasAttribute('src')) {
-        currentTrackIdRef.current = null;
-        audio.removeAttribute('src');
-        audio.load();
-      }
+    if (!isListening || !roomOutputClaimedRef.current) {
+      if (AudioManager.clearRoomTrack()) currentTrackIdRef.current = null;
       return;
     }
 
+    const audio = audioRef.current;
     console.log('[AUDIO SYNC]', {
       time: new Date().toISOString(),
       trackId: currentTrack.id,
@@ -328,7 +330,7 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
     });
 
     const trackId = Number(currentTrack.id);
-    if (currentTrackIdRef.current !== trackId) {
+    if (currentTrackIdRef.current !== trackId || AudioManager.playbackSource !== 'room') {
       console.log('[AUDIO TRACK CHANGE]', {
         previousTrackId: currentTrackIdRef.current,
         nextTrackId: trackId,
@@ -336,7 +338,10 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
       });
 
       currentTrackIdRef.current = trackId;
-      audio.src = `/stream/room/${roomId}/stream?track=${trackId}&t=${Date.now()}`;
+      AudioManager.loadRoomTrack(
+        currentTrack,
+        `/stream/room/${roomId}/stream?track=${trackId}&t=${Date.now()}`,
+      );
       const syncPosition = () => {
         const duration = Number(audio.duration);
         const target = Math.max(0, Math.min(Number(position) || 0, duration > 0 ? duration - 0.25 : Number(position) || 0));
@@ -509,7 +514,7 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
       volume: audio?.volume ?? 0.8,
       isListening,
       controls: {
-        setListening: (listening) => setIsListening(Boolean(listening)),
+        setListening: (listening) => setRoomListening(listening),
         leave: leaveRoom,
         setVolume: (volume) => {
           if (audioRef.current) audioRef.current.volume = Math.max(0, Math.min(1, volume));
@@ -530,6 +535,9 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
 
   async function leaveRoom() {
     manualLeavingRef.current = true;
+    roomOutputClaimedRef.current = false;
+    AudioManager.clearRoomTrack();
+    setIsListening(false);
     try {
       const response = await fetch(`/rooms/${roomId}/leave`, {
         method: 'POST',
@@ -542,10 +550,14 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
     } catch {
       notifyTrackAction('playbackOffline');
     }
-    audioRef.current?.pause();
     clearRoomPlayback(roomId);
     onEndSessionRef.current?.();
     navigate('/');
+  }
+
+  function setRoomListening(listening) {
+    roomOutputClaimedRef.current = Boolean(listening);
+    setIsListening(Boolean(listening));
   }
 
   function sendChat() {
@@ -556,7 +568,6 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
   if (!joined) {
     return (
       <>
-        <audio id="audioPlayer" ref={audioRef} preload="none" />
         {isActive && (
           <RoomLobby
             roomId={roomId}
@@ -566,7 +577,7 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
             }}
             onJoin={(result) => {
               joinConfirmedRef.current = Boolean(result?.alreadyJoined);
-              setIsListening(true);
+              setRoomListening(true);
               setJoined(true);
             }}
           />
@@ -577,7 +588,6 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
 
   return (
     <>
-      <audio id="audioPlayer" ref={audioRef} preload="none" />
       <div className={`room-page ${isActive ? '' : 'room-page-hidden'}`}>
       <div className="room-topbar glass glass-secondary glass-refract">
         <button className="topbar-back glass-tertiary" onClick={() => navigate('/')}><i className="fa-solid fa-arrow-left" /></button>
@@ -607,7 +617,7 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
               <button
                 className="ctrl-btn ctrl-btn-lg"
                 disabled={!currentTrack}
-                onClick={() => setIsListening((listening) => !listening)}
+                onClick={() => setRoomListening(!isListening)}
                 title={isListening ? 'Отключиться от источника звука' : 'Подключиться к источнику звука'}
                 aria-label={isListening ? 'Отключиться от источника звука' : 'Подключиться к источнику звука'}
               >
@@ -632,7 +642,7 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
         <aside className="room-right">
           <section className="glass glass-secondary queue-panel">
             <div className="panel-header">
-              <div className="panel-title"><i className="fa-solid fa-list-music" /> Очередь</div>
+              <div className="panel-title"><i className="fa-solid fa-list-ul" /> Очередь</div>
               <div className="header-actions">
                 <button className="btn btn-icon" title="Открыть управление на странице Live" onClick={() => navigate(`/live?room_id=${roomId}`)}>
                   <i className="fa-solid fa-sliders" />

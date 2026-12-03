@@ -17,7 +17,7 @@ import re
 import httpx
 
 from app.database.session import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, get_optional_current_user
 from app.database.models import (
     User,
     Track,
@@ -102,15 +102,22 @@ class FavoriteRequest(BaseModel):
 class CreatePlaylistRequest(BaseModel):
     name: str = Field(..., max_length=120)
     description: Optional[str] = Field(default=None, max_length=500)
+    is_public: bool = False
+    track_ids: list[int] = Field(default_factory=list)
 
 
 class UpdatePlaylistRequest(BaseModel):
     name: Optional[str] = Field(default=None, max_length=120)
     description: Optional[str] = Field(default=None, max_length=500)
+    is_public: Optional[bool] = None
 
 
 class AddPlaylistTrackRequest(BaseModel):
     track_id: int = Field(..., gt=0)
+
+
+class ReorderPlaylistTracksRequest(BaseModel):
+    track_ids: list[int] = Field(default_factory=list)
 
 
 # ==================== Library Endpoints ====================
@@ -726,9 +733,11 @@ async def play_track(
 
 # ==================== Playlist Endpoints ====================
 
-def _serialize_playlist(playlist: Playlist) -> dict:
+def _serialize_playlist(playlist: Playlist, owner: Optional[User] = None) -> dict:
     return {
         "id": playlist.id,
+        "owner_id": playlist.owner_id,
+        "owner_name": (owner.display_name or owner.username) if owner else None,
         "name": playlist.name,
         "description": playlist.description,
         "thumbnail": playlist.thumbnail,
@@ -759,7 +768,89 @@ def list_my_playlists(
         .order_by(Playlist.updated_at.desc(), Playlist.id.desc())
         .all()
     )
-    return {"items": [_serialize_playlist(playlist) for playlist in playlists]}
+    return {"items": [_serialize_playlist(playlist, current_user) for playlist in playlists]}
+
+
+@router.get("/playlists/public")
+def list_public_playlists(
+    db: Session = Depends(get_db),
+):
+    playlists = (
+        db.query(Playlist, User)
+        .join(User, User.id == Playlist.owner_id)
+        .filter(Playlist.is_public.is_(True))
+        .order_by(
+            Playlist.track_count.desc(),
+            Playlist.updated_at.desc(),
+            Playlist.id.desc(),
+        )
+        .all()
+    )
+    return {
+        "items": [
+            {
+                **_serialize_playlist(playlist, owner),
+            }
+            for playlist, owner in playlists
+        ]
+    }
+
+
+@router.get("/playlists/public/{playlist_id}/tracks")
+def list_public_playlist_tracks(
+    playlist_id: int,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+):
+    playlist = db.query(Playlist).filter(
+        Playlist.id == playlist_id,
+        Playlist.is_public.is_(True),
+    ).first()
+    if not playlist:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Playlist not found")
+
+    entries_query = (
+        db.query(PlaylistTrack, Track, UserTrack)
+        .join(Track, Track.id == PlaylistTrack.track_id)
+        .outerjoin(
+            UserTrack,
+            (UserTrack.track_id == Track.id)
+            & (
+                UserTrack.user_id == current_user.id
+                if current_user
+                else UserTrack.user_id.is_(None)
+            ),
+        )
+        .filter(PlaylistTrack.playlist_id == playlist.id)
+        .order_by(PlaylistTrack.order, PlaylistTrack.id)
+    )
+    entries = entries_query.all()
+    owner = db.query(User).filter(User.id == playlist.owner_id).first()
+    return {
+        "playlist": {
+            **_serialize_playlist(playlist, owner),
+        },
+        "tracks": [
+            {
+                "id": track.id,
+                "title": track.title,
+                "artist": track.artist,
+                "album": track.album,
+                "duration": track.duration,
+                "genre": track.genre,
+                "year": track.year,
+                "thumbnail": track.thumbnail_url,
+                "processing_status": track.processing_status,
+                "in_library": user_track is not None,
+                "playable": bool(
+                    user_track
+                    and track.processing_status == "ready"
+                    and (track.local_file_path or track.stream_url)
+                ),
+            }
+            for _, track, user_track in entries
+        ],
+    }
 
 
 @router.post("/playlists", status_code=status.HTTP_201_CREATED)
@@ -775,17 +866,104 @@ def create_playlist(
     if any(playlist.name.strip().casefold() == name.casefold() for playlist in existing):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Playlist with this name already exists")
 
+    track_ids = request.track_ids
+    if len(set(track_ids)) != len(track_ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Track IDs must be unique",
+        )
+
+    selected_tracks = []
+    if track_ids:
+        selected_tracks = (
+            db.query(Track)
+            .join(UserTrack, UserTrack.track_id == Track.id)
+            .filter(
+                UserTrack.user_id == current_user.id,
+                Track.id.in_(track_ids),
+            )
+            .all()
+        )
+        if len(selected_tracks) != len(track_ids):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="One or more tracks were not found in your library",
+            )
+    tracks_by_id = {track.id: track for track in selected_tracks}
+
     playlist = Playlist(
         owner_id=current_user.id,
         name=name,
         description=request.description.strip() if request.description else None,
-        track_count=0,
-        total_duration=0,
+        is_public=request.is_public,
+        track_count=len(track_ids),
+        total_duration=sum((tracks_by_id[track_id].duration or 0) for track_id in track_ids),
     )
     db.add(playlist)
+    db.flush()
+    db.add_all([
+        PlaylistTrack(playlist_id=playlist.id, track_id=track_id, order=order)
+        for order, track_id in enumerate(track_ids)
+    ])
     db.commit()
     db.refresh(playlist)
-    return _serialize_playlist(playlist)
+    return _serialize_playlist(playlist, current_user)
+
+
+@router.post("/playlists/{playlist_id}/cover")
+async def upload_playlist_cover(
+    playlist_id: int,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    playlist = _get_owned_playlist(db, playlist_id, current_user.id)
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported image type: {suffix or 'unknown'}",
+        )
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty file")
+    if len(contents) > 5 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Image too large (max 5 MB)",
+        )
+
+    covers_dir = COVERS_DIR / f"user_{current_user.id}"
+    covers_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"playlist_{playlist.id}_{uuid4().hex}{suffix}"
+    cover_path = covers_dir / filename
+    cover_path.write_bytes(contents)
+
+    playlist.thumbnail = f"/static/uploads/covers/user_{current_user.id}/{filename}"
+    db.commit()
+    db.refresh(playlist)
+    return {
+        "success": True,
+        "cover_url": playlist.thumbnail,
+        "playlist": _serialize_playlist(playlist, current_user),
+    }
+
+
+@router.delete("/playlists/{playlist_id}/cover")
+def delete_playlist_cover(
+    playlist_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    playlist = _get_owned_playlist(db, playlist_id, current_user.id)
+    playlist.thumbnail = None
+    db.commit()
+    db.refresh(playlist)
+    return {
+        "success": True,
+        "playlist": _serialize_playlist(playlist, current_user),
+    }
 
 
 @router.patch("/playlists/{playlist_id}")
@@ -809,10 +987,12 @@ def update_playlist(
         playlist.name = name
     if request.description is not None:
         playlist.description = request.description.strip()
+    if request.is_public is not None:
+        playlist.is_public = request.is_public
 
     db.commit()
     db.refresh(playlist)
-    return _serialize_playlist(playlist)
+    return _serialize_playlist(playlist, current_user)
 
 
 @router.delete("/playlists/{playlist_id}")
@@ -849,7 +1029,7 @@ def list_playlist_tracks(
         .all()
     )
     return {
-        "playlist": _serialize_playlist(playlist),
+        "playlist": _serialize_playlist(playlist, current_user),
         "tracks": [
             {
                 "id": track.id,
@@ -908,7 +1088,40 @@ def add_playlist_track(
     playlist.total_duration = (playlist.total_duration or 0) + (track.duration or 0)
     db.commit()
     db.refresh(playlist)
-    return _serialize_playlist(playlist)
+    return _serialize_playlist(playlist, current_user)
+
+
+@router.put("/playlists/{playlist_id}/tracks/order")
+def reorder_playlist_tracks(
+    playlist_id: int,
+    request: ReorderPlaylistTracksRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    playlist = _get_owned_playlist(db, playlist_id, current_user.id)
+    requested_ids = request.track_ids
+    if len(set(requested_ids)) != len(requested_ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Track IDs must be unique",
+        )
+
+    entries = db.query(PlaylistTrack).filter(
+        PlaylistTrack.playlist_id == playlist.id
+    ).all()
+    if set(requested_ids) != {entry.track_id for entry in entries}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Track IDs must match the tracks in this playlist",
+        )
+
+    entries_by_track_id = {entry.track_id: entry for entry in entries}
+    for order, track_id in enumerate(requested_ids):
+        entries_by_track_id[track_id].order = order
+    playlist.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(playlist)
+    return _serialize_playlist(playlist, current_user)
 
 
 @router.delete("/playlists/{playlist_id}/tracks/{track_id}")
@@ -934,7 +1147,7 @@ def remove_playlist_track(
     )
     db.commit()
     db.refresh(playlist)
-    return _serialize_playlist(playlist)
+    return _serialize_playlist(playlist, current_user)
 
 
 @router.post("/playlists/import")
