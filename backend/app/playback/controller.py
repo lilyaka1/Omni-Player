@@ -105,6 +105,17 @@ _ALLOWED_TRANSITIONS = {
     'stopped': ['idle'],
 }
 
+# Состояния элемента очереди. Они описывают загрузку/доступность файла, а не
+# состояние проигрывания PlaybackSession.
+_QUEUE_TRANSITIONS = {
+    'waiting_download': ['ready', 'failed', 'skipped'],
+    'ready': ['waiting_download', 'playing', 'failed', 'skipped', 'played'],
+    'playing': ['ready', 'played', 'failed', 'skipped'],
+    'failed': ['waiting_download', 'ready', 'skipped'],
+    'played': ['ready', 'skipped'],
+    'skipped': ['ready', 'waiting_download'],
+}
+
 
 def update_playback_session(room_id: int, new_state: str, current_queue_item_id: Optional[int] = None, expected_end_at=None, force: bool = False, playback_position: Optional[float] = None) -> Optional[PlaybackSession]:
     """
@@ -126,6 +137,8 @@ def update_playback_session(room_id: int, new_state: str, current_queue_item_id:
                 sess = PlaybackSession(room_id=room_id, current_queue_item_id=current_queue_item_id, playback_state=new_state)
                 if expected_end_at:
                     sess.expected_end_at = expected_end_at
+                if playback_position is not None:
+                    sess.playback_position = playback_position
                 db.add(sess)
                 db.commit()
                 db.refresh(sess)
@@ -160,9 +173,8 @@ def update_playback_session(room_id: int, new_state: str, current_queue_item_id:
                 db.rollback()
                 return None
 
-            # Also update Room.playback_position if provided
             if playback_position is not None:
-                db.query(Room).filter(Room.id == room_id).update({Room.playback_position: playback_position})
+                update_values[PlaybackSession.playback_position] = playback_position
 
             db.commit()
             sess = db.query(PlaybackSession).filter(PlaybackSession.room_id == room_id).first()
@@ -179,7 +191,7 @@ def update_queue_state(room_track_id: int, new_state: str) -> bool:
         if not rt:
             return False
         cur = getattr(rt, 'queue_state', 'ready')
-        allowed = _ALLOWED_TRANSITIONS.get(cur, [])
+        allowed = _QUEUE_TRANSITIONS.get(cur, [])
         if new_state == cur:
             return True
         if new_state not in allowed:
@@ -200,19 +212,19 @@ def _select_ready_roomtrack(db, room_id: int, after_order=None, after_id=None, l
     Pick the next playable RoomTrack for the room.
 
     Selection is driven by RoomTrack.queue_state only — NOT by Track/TrackAsset.
-    With on-demand download the next track is fetched lazily when it becomes
-    current, so gating selection on a 'ready' asset would deadlock (a track can
-    never be selected because it was never downloaded, and is never downloaded
-    because it was never selected).
+    A track may become current only after its download has completed and the
+    local file has been validated. Selecting ``waiting_download`` here makes a
+    DRM/preview item replace the current track before the downloader can report
+    its failure and can stall the whole room.
 
-    - normal mode: next item with queue_state in (ready, waiting_download, processing),
-      ordered by order then id; restricted to items after the current one when
-      after_order/after_id is given. Returns None when the queue is exhausted.
+    - normal mode: next item with queue_state ``ready``, ordered by order then
+      id; restricted to items after the current one when after_order/after_id
+      is given. Returns None when the queue is exhausted.
     - loop mode: round-robin by order ignoring queue_state — next by order after
       the current item, wrapping to the first track of the room.
     
-    NOTE: 'processing' state is included so tracks being downloaded are visible
-    and don't disappear from the queue UI.
+    Downloading/failed items remain visible in the queue UI; they are simply not
+    eligible for playback.
     """
     if loop_mode:
         nxt = None
@@ -241,7 +253,7 @@ def _select_ready_roomtrack(db, room_id: int, after_order=None, after_id=None, l
 
     q = db.query(RoomTrack).filter(
         RoomTrack.room_id == room_id,
-        RoomTrack.queue_state.in_(['ready', 'waiting_download', 'processing']),
+        RoomTrack.queue_state == 'ready',
     )
     if after_order is not None:
         q = q.filter(RoomTrack.order > after_order)
@@ -251,6 +263,7 @@ def _select_ready_roomtrack(db, room_id: int, after_order=None, after_id=None, l
 
 
 def ensure_track_and_asset(db, room_track: RoomTrack, local_path: str, info: Optional[dict] = None) -> Optional[int]:
+    from app.services.media_types import audio_media_type
     """
     Create/update the Track + TrackAsset(status='ready') 'downloaded' cache record
     for a RoomTrack whose audio was just downloaded to local_path.
@@ -306,7 +319,7 @@ def ensure_track_and_asset(db, room_track: RoomTrack, local_path: str, info: Opt
             track_id=track.id,
             source_type='local',
             local_path=local_path,
-            mime='audio/mpeg',
+            mime=audio_media_type(local_path),
             duration=duration,
             status='ready',
         )
@@ -314,7 +327,7 @@ def ensure_track_and_asset(db, room_track: RoomTrack, local_path: str, info: Opt
     else:
         asset.source_type = 'local'
         asset.local_path = local_path
-        asset.mime = 'audio/mpeg'
+        asset.mime = audio_media_type(local_path)
         asset.duration = duration
         asset.status = 'ready'
 
@@ -398,7 +411,7 @@ def start_playback(room_id: int) -> Optional[int]:
                 expected_end = None
 
             try:
-                update_playback_session(room_id, 'playing', current_queue_item_id=first.id, expected_end_at=expected_end, force=True)
+                update_playback_session(room_id, 'playing', current_queue_item_id=first.id, expected_end_at=expected_end, force=True, playback_position=0.0)
             except Exception:
                 pass
 
@@ -408,7 +421,7 @@ def start_playback(room_id: int) -> Optional[int]:
             db.close()
 
 
-def next_track(room_id: int) -> Optional[int]:
+def next_track(room_id: int, expected_current_id: Optional[int] = None) -> Optional[int]:
     """
     Переключить на следующий трек в очереди.
 
@@ -426,6 +439,12 @@ def next_track(room_id: int) -> Optional[int]:
                 return None
 
             current_id = room.now_playing_track_id
+
+            # A client may report an ``ended`` event after another client already
+            # advanced the room. Check under the room lock so duplicate reports
+            # cannot skip more than one queue item.
+            if expected_current_id is not None and current_id != expected_current_id:
+                return None
 
             if current_id is None:
                 return start_playback(room_id)
@@ -468,7 +487,7 @@ def next_track(room_id: int) -> Optional[int]:
                     expected_end = None
 
                 try:
-                    update_playback_session(room_id, 'playing', current_queue_item_id=next_row.id, expected_end_at=expected_end)
+                    update_playback_session(room_id, 'playing', current_queue_item_id=next_row.id, expected_end_at=expected_end, playback_position=0.0)
                 except Exception:
                     pass
 
@@ -498,7 +517,7 @@ def next_track(room_id: int) -> Optional[int]:
                         except Exception:
                             expected_end = None
                         try:
-                            update_playback_session(room_id, 'playing', current_queue_item_id=first.id, expected_end_at=expected_end)
+                            update_playback_session(room_id, 'playing', current_queue_item_id=first.id, expected_end_at=expected_end, playback_position=0.0)
                         except Exception:
                             pass
                         on_playback_event(room_id, "next", {"track_id": first.id})
@@ -512,14 +531,14 @@ def next_track(room_id: int) -> Optional[int]:
             db.close()
 
 
-def advance_playback(room_id: int) -> Optional[int]:
+def advance_playback(room_id: int, expected_current_id: Optional[int] = None) -> Optional[int]:
     """
     Атомарный advance — то же что next_track, но с явным именем.
 
     Существует для семантической ясности: advance = переход к следующему треку.
     Используй этот метод когда нужно продвинуть воспроизведение вперёд.
     """
-    return next_track(room_id)
+    return next_track(room_id, expected_current_id=expected_current_id)
 
 
 def set_now_playing(room_id: int, track_id: int) -> bool:
@@ -542,12 +561,31 @@ def set_now_playing(room_id: int, track_id: int) -> bool:
             if not room:
                 return False
 
-            track = db.query(RoomTrack).filter(
-                RoomTrack.id == track_id,
-                RoomTrack.room_id == room_id,
-            ).first()
-            if not track:
+            queue_rows = (
+                db.query(RoomTrack)
+                .filter(RoomTrack.room_id == room_id)
+                .order_by(RoomTrack.order.nullsfirst(), RoomTrack.id)
+                .all()
+            )
+            track_index = next(
+                (index for index, row in enumerate(queue_rows) if row.id == track_id),
+                None,
+            )
+            if track_index is None:
                 return False
+            track = queue_rows[track_index]
+            queue_state = str(track.queue_state or "ready").lower()
+            if queue_state not in {"ready", "playing", "played", "skipped"}:
+                return False
+
+            # Replaying an item starts a new forward pass through items that
+            # are already terminal or stale after it; earlier items stay unchanged.
+            if queue_state in {"played", "skipped"}:
+                track.queue_state = "ready"
+            track.queue_state = "playing"
+            for queued_track in queue_rows[track_index + 1:]:
+                if queued_track.queue_state in {"played", "playing"}:
+                    queued_track.queue_state = "ready"
 
             prev_id = room.now_playing_track_id
             room.now_playing_track_id = track_id
@@ -562,11 +600,6 @@ def set_now_playing(room_id: int, track_id: int) -> bool:
                     expected_end = datetime.utcnow() + timedelta(seconds=int(track.duration or 0))
             except Exception:
                 expected_end = None
-
-            try:
-                update_queue_state(track_id, 'playing')
-            except Exception:
-                pass
 
             try:
                 update_playback_session(room_id, 'playing', current_queue_item_id=track_id, expected_end_at=expected_end, force=True)
@@ -604,8 +637,34 @@ def stop_playback(room_id: int) -> bool:
                 return False
 
             prev_id = room.now_playing_track_id
+            session = (
+                db.query(PlaybackSession)
+                .filter(PlaybackSession.room_id == room_id)
+                .with_for_update()
+                .first()
+            )
+            current_id = (
+                session.current_queue_item_id if session else None
+            ) or prev_id
+            if current_id:
+                current = db.query(RoomTrack).filter(RoomTrack.id == current_id).first()
+                if current and current.queue_state == "playing":
+                    current.queue_state = "ready"
+
             room.now_playing_track_id = None
+            room.is_playing = False
+            room.playback_started_at = None
+            if session:
+                session.current_queue_item_id = None
+                session.playback_state = "stopped"
+                session.expected_end_at = None
+                session.playback_position = 0.0
+                session.generation = (session.generation or 0) + 1
+                session.updated_at = datetime.utcnow()
             db.commit()
+
+            from app.playback.timeline import timeline_manager
+            timeline_manager.stop(room_id)
 
             on_playback_event(room_id, "stopped", {
                 "prev_track_id": prev_id,
@@ -789,6 +848,7 @@ def playback_tick(room_id: int, recovery_timeout_seconds: int = 10, max_retries:
                     current_queue_item_id=first.id,
                     playback_state='playing',
                     expected_end_at=expected_end,
+                    playback_position=0.0,
                     generation=1,
                 )
                 db.add(sess)
@@ -933,6 +993,7 @@ def _inner_advance(db, room, room_id: int, sess: PlaybackSession) -> None:
         sess.current_queue_item_id = first.id
         sess.playback_state = 'playing'
         sess.expected_end_at = expected_end
+        sess.playback_position = 0.0
         sess.generation = (sess.generation or 0) + 1
         sess.updated_at = datetime.utcnow()
         db.commit()
@@ -969,6 +1030,7 @@ def _inner_advance(db, room, room_id: int, sess: PlaybackSession) -> None:
             sess.current_queue_item_id = first.id
             sess.playback_state = 'playing'
             sess.expected_end_at = expected_end
+            sess.playback_position = 0.0
             sess.generation = (sess.generation or 0) + 1
             sess.updated_at = datetime.utcnow()
             db.commit()

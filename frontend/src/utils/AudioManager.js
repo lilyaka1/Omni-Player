@@ -12,7 +12,9 @@ class AudioManager {
     this.audio.preload = 'metadata';
     this.listeners = new Map();
     this.currentTrack = null;
+    this.playbackSource = null;
     this.isPlaying = false;
+    this._playRequestId = 0;
     this.volume = 0.85;
     this.playbackRate = 1.0;
 
@@ -24,7 +26,6 @@ class AudioManager {
     this.audio.volume = this.volume;
 
     this._setupEventListeners();
-    this._setupMediaSession();
 
     AudioManager.instance = this;
   }
@@ -54,13 +55,11 @@ class AudioManager {
     this.audio.addEventListener('play', () => {
       this.isPlaying = true;
       this._emit('play');
-      this._updateMediaSession();
     });
 
     this.audio.addEventListener('pause', () => {
       this.isPlaying = false;
       this._emit('pause');
-      this._updateMediaSession();
     });
 
     this.audio.addEventListener('waiting', () => {
@@ -72,75 +71,74 @@ class AudioManager {
     });
   }
 
-  _setupMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-
-    navigator.mediaSession.setActionHandler('play', () => {
-      this.play();
-    });
-
-    navigator.mediaSession.setActionHandler('pause', () => {
-      this.pause();
-    });
-
-    navigator.mediaSession.setActionHandler('previoustrack', () => {
-      this._emit('previoustrack');
-    });
-
-    navigator.mediaSession.setActionHandler('nexttrack', () => {
-      this._emit('nexttrack');
-    });
-
-    navigator.mediaSession.setActionHandler('seekto', (details) => {
-      if (details.seekTime) {
-        this.seek(details.seekTime);
-      }
-    });
-  }
-
-  _updateMediaSession() {
-    if (!('mediaSession' in navigator) || !this.currentTrack) return;
-
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: this.currentTrack.title || 'Unknown Track',
-      artist: this.currentTrack.artist || 'Unknown Artist',
-      album: this.currentTrack.album || '',
-      artwork: this.currentTrack.thumbnail
-        ? [{ src: this.currentTrack.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
-        : [],
-    });
-
-    navigator.mediaSession.playbackState = this.isPlaying ? 'playing' : 'paused';
-  }
-
   loadTrack(track) {
+    // Changing src/load aborts any pending play() promise. Invalidate that
+    // promise first so a fast queue change cannot report a false play error.
+    this._playRequestId += 1;
+    this.audio.pause();
     if (!track || !track.playUrl) {
       this.audio.removeAttribute('src');
       this.audio.load();
       this.currentTrack = null;
+      this.playbackSource = null;
       this._emit('trackchange', { track: null });
       return;
     }
 
     this.currentTrack = track;
+    this.playbackSource = 'library';
     this.audio.src = track.playUrl;
     this.audio.load();
     this._emit('trackchange', { track });
-    this._updateMediaSession();
+  }
+
+  loadRoomTrack(track, playUrl) {
+    if (!track || !playUrl) {
+      this.clearRoomTrack();
+      return;
+    }
+
+    this._playRequestId += 1;
+    this.audio.pause();
+    this.currentTrack = { ...track, playUrl };
+    this.playbackSource = 'room';
+    this.audio.src = playUrl;
+    this.audio.load();
+    this._emit('trackchange', { track: this.currentTrack });
+  }
+
+  clearRoomTrack() {
+    if (this.playbackSource !== 'room') return false;
+
+    this._playRequestId += 1;
+    this.audio.pause();
+    this.audio.removeAttribute('src');
+    this.audio.load();
+    this.currentTrack = null;
+    this.playbackSource = null;
+    this._emit('trackchange', { track: null });
+    return true;
   }
 
   async play() {
+    const requestId = ++this._playRequestId;
     try {
       await this.audio.play();
+      if (requestId !== this._playRequestId) return false;
       return true;
     } catch (error) {
-      console.error('Play failed:', error);
-      this._emit('error', { error });
+      // Browser cancellation is expected when another track is loaded or
+      // pause() is called before play() settles.
+      if (error?.name !== 'AbortError' && requestId === this._playRequestId) {
+        console.error('Play failed:', error);
+        this._emit('error', { error });
+      }
       return false;
     }
   }
 
   pause() {
+    this._playRequestId += 1;
     this.audio.pause();
   }
 
@@ -219,6 +217,8 @@ class AudioManager {
   destroy() {
     this.audio.pause();
     this.audio.removeAttribute('src');
+    this.currentTrack = null;
+    this.playbackSource = null;
     this.listeners.clear();
     AudioManager.instance = null;
   }

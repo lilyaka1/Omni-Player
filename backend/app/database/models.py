@@ -25,6 +25,7 @@ class UserRole(str, enum.Enum):
 class SourceEnum(str, enum.Enum):
     SOUNDCLOUD = "soundcloud"
     YOUTUBE = "youtube"
+    DEEZER = "deezer"
     LOCAL = "local"
 
 
@@ -184,6 +185,19 @@ class Track(Base):
     updated_at = Column(DateTime, onupdate=datetime.utcnow)
 
 
+class TrackLyrics(Base):
+    """Shared provider lyrics cached for a track; user edits live in UserTrackOverride."""
+    __tablename__ = "track_lyrics"
+
+    track_id = Column(Integer, ForeignKey("track.id", ondelete="CASCADE"), primary_key=True)
+    provider = Column(String(32), nullable=False, default="lrclib")
+    provider_track_id = Column(String(128), nullable=True)
+    lrc_content = Column(Text, nullable=True)
+    is_instrumental = Column(Boolean, default=False, nullable=False)
+    checked_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    retry_after = Column(DateTime, nullable=True)
+
+
 class TrackAsset(Base):
     __tablename__ = "track_asset"
 
@@ -230,6 +244,22 @@ class UserTrack(Base):
     last_played_at = Column(DateTime)
     user_rating = Column(Integer)
     user_notes = Column(String)
+
+
+class UserTrackOverride(Base):
+    """Per-user metadata and lyrics for a track in that user's library."""
+    __tablename__ = "user_track_override"
+
+    user_id = Column(Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    track_id = Column(Integer, ForeignKey("track.id", ondelete="CASCADE"), primary_key=True)
+    title = Column(String(200), nullable=True)
+    artist = Column(String(200), nullable=True)
+    album = Column(String(200), nullable=True)
+    genre = Column(String(80), nullable=True)
+    year = Column(Integer, nullable=True)
+    cover_url = Column(String, nullable=True)
+    lrc_content = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class Playlist(Base):

@@ -7,19 +7,57 @@ import json as json_lib
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Body
 from sqlalchemy.orm import Session
 from app.core.dependencies import get_db, get_current_user
-from app.database.models import User, RoomTrack, Room, Track, SourceEnum
+from app.database.models import User, RoomTrack, Room, Track, PlaybackSession, SourceEnum
 from app.domains.rooms.service import RoomService
 from app.domains.rooms.schemas import RoomCreate, RoomResponse, RoomUpdate, RoomDetailResponse, RoomUserResponse
 from app.domains.auth.service import AuthService
 from app.room.queue import get_room_state
 from app.services.metadata import split_artist_title
+from app.domains.tracks.service import search_soundcloud
+from app.services.room_track_availability import is_room_track_downloadable
 from app.domains.auth.service import decode_token
 from fastapi import Request
 
 router = APIRouter(prefix="/rooms", tags=["rooms"])
 
 
-async def _broadcast_queue_update(room_id: int, db: Session):
+@router.get("/{room_id}/track-search")
+async def search_room_tracks(
+    room_id: int,
+    q: str = Query(..., min_length=2, max_length=100),
+    limit: int = Query(6, ge=1, le=8),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not current_user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    if not RoomService(db).get_room(room_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+    candidates = await search_soundcloud(q, limit=limit)
+    semaphore = asyncio.Semaphore(3)
+
+    async def verify(candidate):
+        async with semaphore:
+            return await is_room_track_downloadable(
+                candidate.get("source", ""),
+                str(candidate.get("source_track_id") or ""),
+            )
+
+    verified = await asyncio.gather(*(verify(candidate) for candidate in candidates))
+    tracks = [
+        {**candidate, "availability": "FULL", "room_downloadable": True}
+        for candidate, downloadable in zip(candidates, verified)
+        if downloadable
+    ]
+    return {"tracks": tracks[:limit], "checked": len(candidates)}
+
+
+async def _broadcast_queue_update(
+    room_id: int,
+    db: Session,
+    updated_by_user_id: int,
+):
     """Broadcast updated queue state to all WebSocket clients in the room."""
     try:
         room = db.query(Room).filter(Room.id == room_id).first()
@@ -31,13 +69,14 @@ async def _broadcast_queue_update(room_id: int, db: Session):
         from app.websocket.manager import manager as ws_manager
         if ws_manager and room_id in ws_manager.active_connections:
             payload = {
-                "type": "queue_update",
+                "type": "queue_updated",
                 "data": {
                     "queue": queue,
                     "queue_version": getattr(room, 'queue_version', 0),
                     "current_track_id": queue_data.get("current_track_id"),
                     "current_track": queue_data.get("current_track"),
                     "playback_session": queue_data.get("playback_session"),
+                    "updated_by_user_id": updated_by_user_id,
                 },
                 "event_id": str(uuid4()),
             }
@@ -120,6 +159,13 @@ def join_room(
     
     if not room:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+    users = room_service.get_room_users(room_id)
+    if any(user.id == current_user.id for user in users):
+        return {"success": True, "already_joined": True}
+    max_users = getattr(room, "max_users", None) or 50
+    if len(users) >= max_users:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Room is full")
     
     # Проверка пароля для приватных комнат
     if room.room_type == "private" and room.password_hash:
@@ -252,6 +298,26 @@ async def add_room_track(
     if not isinstance(payload, dict):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid payload")
 
+    source = str(payload.get("source") or "youtube").lower()
+    source_track_id = str(payload.get("source_track_id") or payload.get("id") or "")
+    if source != "local":
+        if source != "soundcloud" or not await is_room_track_downloadable(source, source_track_id):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="В комнату можно добавлять только полностью доступные для загрузки треки SoundCloud",
+            )
+
+    duplicate = db.query(RoomTrack).filter(
+        RoomTrack.room_id == room_id,
+        RoomTrack.source == source,
+        RoomTrack.source_track_id == source_track_id,
+    ).first()
+    if duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Track already exists in room queue",
+        )
+
     max_order = (
         db.query(RoomTrack.order)
         .filter(RoomTrack.room_id == room_id)
@@ -290,8 +356,8 @@ async def add_room_track(
 
     track = RoomTrack(
         room_id=room_id,
-        source=payload.get("source") or "youtube",
-        source_track_id=payload.get("source_track_id") or str(payload.get("id") or ""),
+        source=source,
+        source_track_id=source_track_id,
         title=title,
         artist=artist,
         duration=payload.get("duration") or 0,
@@ -335,10 +401,16 @@ async def add_room_track(
                 except Exception:
                     pass
         else:
-            # Legacy/unknown tracks: assume ready to avoid blocking
+            # External tracks are not playable until prefetch has produced and
+            # validated a local asset.  Marking an unknown URL as ready lets a
+            # DRM/preview track become the room's current track and stalls the
+            # whole room before the downloader can report the error.
             try:
                 from app.playback.controller import update_queue_state
-                update_queue_state(track.id, 'ready')
+                update_queue_state(
+                    track.id,
+                    'ready' if track.source in (SourceEnum.LOCAL, "local") else 'waiting_download',
+                )
             except Exception:
                 pass
         db.commit()
@@ -383,10 +455,27 @@ async def add_room_track(
             pass
 
     # Broadcast queue update to all WS clients
-    try:
-        asyncio.create_task(_broadcast_queue_update(room_id, db))
-    except Exception as e:
-        print(f"⚠️ [router] broadcast_queue_update after add failed: {e}")
+    await _broadcast_queue_update(room_id, db, current_user.id)
+
+    # Начинаем загрузку сразу после добавления, а не только при старте
+    # воспроизведения. Состояние элемента уже waiting_download, поэтому UI
+    # может честно показать прогресс и результат.
+    # The room prefetcher currently supports SoundCloud only. Never send
+    # YouTube/DRM URLs to it: yt-dlp may block for a long time and leave a
+    # broken current item in the room.
+    if track.source_track_id and str(track.source).lower() in ("soundcloud", "sourceenum.soundcloud"):
+        try:
+            from app.room.manager import room_manager
+            from app.room.providers.soundcloud import soundcloud_client
+            asyncio.create_task(room_manager.prefetch_track_file(
+                track.id,
+                track.source,
+                track.source_track_id,
+                __import__("app.database.session", fromlist=["SessionLocal"]).SessionLocal,
+                soundcloud_client,
+            ))
+        except Exception as e:
+            print(f"⚠️ [router] prefetch after add failed: {e}")
 
     return {
         "id": track.id,
@@ -397,11 +486,12 @@ async def add_room_track(
         "genre": track.genre or "",
         "order": track.order,
         "added_by_id": track.added_by_id,
+        "queue_state": getattr(track, "queue_state", "waiting_download"),
     }
 
 
 @router.delete("/{room_id}/tracks/{track_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_room_track(
+async def delete_room_track(
     room_id: int,
     track_id: int,
     current_user: User = Depends(get_current_user),
@@ -426,18 +516,32 @@ def delete_room_track(
     if track.added_by_id != current_user.id and room.creator_id != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
+    session = db.query(PlaybackSession).filter(
+        PlaybackSession.room_id == room_id
+    ).first()
+    if (
+        room.now_playing_track_id == track_id
+        or (session and session.current_queue_item_id == track_id)
+    ):
+        from app.playback.controller import stop_playback
+        stop_playback(room_id)
+        db.expire_all()
+        track = db.query(RoomTrack).filter(
+            RoomTrack.room_id == room_id,
+            RoomTrack.id == track_id,
+        ).first()
+        if not track:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Track not found")
+
     db.delete(track)
     db.commit()
 
     # Broadcast queue update to all WS clients
-    try:
-        asyncio.create_task(_broadcast_queue_update(room_id, db))
-    except Exception as e:
-        print(f"⚠️ [router] broadcast_queue_update after delete failed: {e}")
+    await _broadcast_queue_update(room_id, db, current_user.id)
 
 
 @router.delete("/{room_id}/tracks", status_code=status.HTTP_204_NO_CONTENT)
-def clear_room_tracks(
+async def clear_room_tracks(
     room_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -453,24 +557,18 @@ def clear_room_tracks(
     if room.creator_id != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
 
+    from app.playback.controller import stop_playback
+    stop_playback(room_id)
+    db.expire_all()
     db.query(RoomTrack).filter(RoomTrack.room_id == room_id).delete(synchronize_session=False)
     db.commit()
-    try:
-        from app.playback.controller import stop_playback
-        stop_playback(room_id)
-    except Exception:
-        # controller unavailable — do not mutate playback state here
-        print(f"⚠️ [router] controller.stop_playback unavailable for room {room_id}")
 
     # Broadcast queue update to all WS clients
-    try:
-        asyncio.create_task(_broadcast_queue_update(room_id, db))
-    except Exception as e:
-        print(f"⚠️ [router] broadcast_queue_update after clear failed: {e}")
+    await _broadcast_queue_update(room_id, db, current_user.id)
 
 
 @router.put("/{room_id}/tracks/reorder")
-def reorder_room_tracks(
+async def reorder_room_tracks(
     room_id: int,
     order: List[int] = Body(...),  # list of track IDs in new order
     current_user: User = Depends(get_current_user),
@@ -495,10 +593,7 @@ def reorder_room_tracks(
     db.commit()
 
     # Broadcast queue update to all WS clients
-    try:
-        asyncio.create_task(_broadcast_queue_update(room_id, db))
-    except Exception as e:
-        print(f"⚠️ [router] broadcast_queue_update after reorder failed: {e}")
+    await _broadcast_queue_update(room_id, db, current_user.id)
 
     return {"ok": True, "room_id": room_id}
 
@@ -718,6 +813,9 @@ def get_room(room_id: int, db: Session = Depends(get_db)):
             detail="Room not found"
         )
     
+    from app.websocket.manager import manager
+
+    listener_count = len(manager.active_connections.get(room_id, []))
     room_users = room_service.get_room_users(room_id)
     users = [
         RoomUserResponse(
@@ -738,7 +836,8 @@ def get_room(room_id: int, db: Session = Depends(get_db)):
         owner_id=getattr(room, "creator_id", None),
         is_active=bool(getattr(room, "is_active", True)),
         max_users=getattr(room, "max_users", None) or 50,
-        current_users=len(users),
+        current_users=listener_count,
+        listener_count=listener_count,
         created_at=room.created_at,
         updated_at=room.updated_at,
         users=users,
@@ -795,7 +894,7 @@ def update_room(
     return _serialize_room(updated_room)
 
 @router.delete("/{room_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_room(
+async def delete_room(
     room_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -820,6 +919,8 @@ def delete_room(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not authorized to delete this room"
         )
-    
+
+    from app.websocket.manager import manager as ws_manager
+    await ws_manager.broadcast_event(room_id, "room_closed", {"room_id": room_id})
     room_service.delete_room(room_id)
     return None

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { notifyTrackAction } from '../utils/trackActions';
 
 /**
  * Pre-join screen for a room.
@@ -33,6 +34,10 @@ export default function RoomLobby({ roomId, onJoin, onBack }) {
             const body = await res.json();
             if (body?.detail) message = body.detail;
           } catch {}
+          if (res.status === 404) notifyTrackAction('roomNotFound');
+          else if (res.status === 409) notifyTrackAction('roomFull');
+          else if (res.status === 403) notifyTrackAction('roomForbidden');
+          else if (res.status >= 500) notifyTrackAction('playbackOffline');
           if (!cancelled) setState({ phase: 'error', error: message, data: null });
           return;
         }
@@ -40,16 +45,21 @@ export default function RoomLobby({ roomId, onJoin, onBack }) {
         if (cancelled) return;
 
         if (!data?.exists) {
+          notifyTrackAction('roomNotFound');
           setState({ phase: 'blocked', data, error: data.message || 'Комната не найдена' });
           return;
         }
         if (!data.can_join) {
+          notifyTrackAction(data.reason === 'full' ? 'roomFull' : 'roomClosed');
           setState({ phase: 'blocked', data, error: data.message || 'Комната недоступна' });
           return;
         }
         setState({ phase: 'ready', data, error: null });
       } catch (e) {
-        if (!cancelled) setState({ phase: 'error', error: 'Сервер недоступен', data: null });
+        if (!cancelled) {
+          notifyTrackAction('playbackOffline');
+          setState({ phase: 'error', error: 'Сервер недоступен', data: null });
+        }
       }
     })();
 
@@ -86,6 +96,11 @@ export default function RoomLobby({ roomId, onJoin, onBack }) {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
+        if (res.status === 404) notifyTrackAction('roomNotFound');
+        else if (res.status === 409) notifyTrackAction('roomFull');
+        else if (res.status === 403 && !String(err.detail || '').toLowerCase().includes('password')) {
+          notifyTrackAction('roomForbidden');
+        }
         if (res.status === 403) {
           setPasswordError(err.detail || 'Неверный пароль');
         } else {
@@ -96,10 +111,9 @@ export default function RoomLobby({ roomId, onJoin, onBack }) {
       }
 
       // Успешно присоединились, вызываем onJoin
-      if (onJoin) {
-        onJoin();
-      }
+      if (onJoin) onJoin({ alreadyJoined: true });
     } catch (error) {
+      notifyTrackAction('playbackOffline');
       setPasswordError('Ошибка сети');
       setIsJoining(false);
     }
@@ -178,7 +192,7 @@ export default function RoomLobby({ roomId, onJoin, onBack }) {
                 <i className="fa-solid fa-user-group" /> {data.user_count || 0}/{data.max_users || 50}
               </span>
               <span className="badge glass-tertiary">
-                <i className="fa-solid fa-list-music" /> {data.track_count || 0} треков
+                <i className="fa-solid fa-list-ul" /> {data.track_count || 0} треков
               </span>
               {data.is_playing && (
                 <span className="badge glass-tertiary">

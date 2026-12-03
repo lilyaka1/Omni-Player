@@ -3,12 +3,11 @@ RoomManager — оркестратор broadcast-потоков для всех 
 
 Архитектура (упрощённая):
    1. При добавлении трека в комнату фоновая таска `prefetch_track_file`
-      скачивает аудио в backend/downloads/{source}_{src_id}.mp3 и пишет
+      скачивает аудио в downloads/{source}_{src_id}.mp3 и пишет
       ЛОКАЛЬНЫЙ путь в RoomTrack.stream_url.
    2. broadcast_loop читает RoomTrack.now_playing → берёт локальный файл →
       запускает ffmpeg → льёт чанки слушателям.
-   3. После трека: проверяет ready voice inserts → проигрывает их по очереди
-      (через тот же ffmpeg+RoomState) → advance_track → следующий трек.
+    3. После трека: advance_track → следующий трек.
 """
 from __future__ import annotations
 
@@ -18,14 +17,13 @@ import time as _t
 from pathlib import Path
 from typing import Dict, Optional
 
-from app.room.ffmpeg import stream_ffmpeg
+from app.core.config import settings
+from app.room.ffmpeg import stream_ffmpeg, validate_audio_file
 from app.room.queue import advance_track, peek_next_track
 from app.room.room_state import RoomState
-from app.voice_inserts.queue import build_room_voice_sequence, get_room_voice_sequence_signature
 
 # Куда складываем локальные mp3
-_BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-_DOWNLOADS_DIR = _BACKEND_DIR / "downloads"
+_DOWNLOADS_DIR = Path(settings.DOWNLOADS_DIR).resolve()
 _DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -40,6 +38,40 @@ def _is_local_file(path: Optional[str]) -> bool:
     if path.startswith(("http://", "https://")):
         return False
     return os.path.isfile(path)
+
+
+def _is_usable_audio_file(path: Optional[str], expected_duration: Optional[float] = None) -> bool:
+    """Return True only for a playable file matching the source duration.
+
+    SoundCloud can expose full-length metadata while the selected CDN format is
+    only a short preview. File size alone cannot detect that case, so validate
+    the actual container and duration before reusing or caching it.
+    """
+    if not _is_local_file(path):
+        return False
+
+    result = validate_audio_file(path, timeout=15)
+    if not result.get("ok"):
+        return False
+
+    actual = result.get("duration")
+    try:
+        expected = float(expected_duration or 0)
+        actual = float(actual or 0)
+    except (TypeError, ValueError):
+        return False
+
+    if actual <= 0:
+        return False
+
+    # A full track reported by metadata must not be replaced by the common
+    # ~30-second SoundCloud preview. Also reject materially truncated files.
+    if expected > 45:
+        tolerance = max(10.0, expected * 0.10)
+        if actual + tolerance < expected:
+            return False
+
+    return True
 
 
 class RoomManager:
@@ -86,21 +118,7 @@ class RoomManager:
                 self.prefetch_room_files(room_id, db_session_factory, soundcloud_client)
             )
 
-            # Pre-playback hook: фиксируем voice inserts до первого запуска loop.
-            try:
-                await self._prepare_room_voice_sequence(bc, room_id)
-            except Exception as e:
-                print(f"⚠️ Room {room_id}: voice inserts pre-playback hook failed: {e}")
-
             print("[ROOM START] room_id =", room_id)
-            print("[ROOM START] inserts =", len(bc.voice_insert_queue))
-
-            # Параллельно прогреваем общий TTS-кэш и фоном докачиваем файлы для всех треков комнаты.
-            try:
-                from app.voice_inserts.queue import prewarm_room
-                asyncio.create_task(prewarm_room(room_id))
-            except Exception as e:
-                print(f"⚠️ Room {room_id}: voice cache prewarm not started: {e}")
 
             bc.running = True
             bc.task = asyncio.create_task(
@@ -159,6 +177,7 @@ class RoomManager:
                 return {
                     "stream_url": t.stream_url,
                     "thumbnail": t.thumbnail,
+                    "duration": t.duration,
                 }
             finally:
                 db.close()
@@ -166,25 +185,44 @@ class RoomManager:
         existing = await asyncio.to_thread(_read_existing)
         if not existing:
             return None
-        if _is_local_file(existing["stream_url"]):
+        if _is_usable_audio_file(existing["stream_url"], existing.get("duration")):
             return existing["stream_url"]
+        if _is_local_file(existing["stream_url"]):
+            # Do not let a cached preview/broken container make every retry
+            # return the same unusable asset.
+            try:
+                Path(existing["stream_url"]).unlink()
+            except OSError:
+                pass
 
         # Достаём page URL — для SC это `source_track_id` (либо чистый ID,
         # либо webpage URL — `download_to_file` приведёт к нужному виду).
         track_url = source_track_id
 
         self._downloading.add(track_id)
+        await self._set_queue_download_state(track_id, "waiting_download")
         try:
             stem = _file_stem(source, source_track_id)
             target_dir = _DOWNLOADS_DIR
             print(f"⬇️ [prefetch] track {track_id}: downloading → {stem}.mp3")
             t0 = _t.perf_counter()
-            info = await soundcloud_client.download_to_file(
-                track_url, target_dir, stem
+            if str(source).lower() != "soundcloud":
+                await self._set_queue_download_state(
+                    track_id, "failed", "Источник не поддерживается для загрузки"
+                )
+                return None
+
+            # A stuck DRM/HLS request must not keep a room task alive forever.
+            info = await asyncio.wait_for(
+                soundcloud_client.download_to_file(track_url, target_dir, stem),
+                timeout=90,
             )
             elapsed = (_t.perf_counter() - t0) * 1000
             if not info or not info.get("path"):
                 print(f"❌ [prefetch] track {track_id}: download failed (+{elapsed:.0f}ms)")
+                await self._set_queue_download_state(
+                    track_id, "failed", (info or {}).get("error") or "Не удалось скачать аудиофайл"
+                )
                 return None
 
             local_path = info["path"]
@@ -197,7 +235,32 @@ class RoomManager:
                 if not v.get("ok"):
                     print(f"❌ [prefetch] track={track_id}: audio broken after download — {v.get('error')}")
                     # Не сохраняем битый путь
+                    try:
+                        Path(local_path).unlink()
+                    except OSError:
+                        pass
+                    await self._set_queue_download_state(track_id, "failed", "Файл повреждён или имеет неверный формат")
                     return None
+                expected_duration = existing.get("duration")
+                try:
+                    expected_duration = float(expected_duration or 0)
+                    actual_duration = float(v.get("duration") or 0)
+                except (TypeError, ValueError):
+                    expected_duration = 0
+                    actual_duration = 0
+                if expected_duration > 45:
+                    tolerance = max(10.0, expected_duration * 0.10)
+                    if actual_duration <= 0 or actual_duration + tolerance < expected_duration:
+                        print(
+                            f"❌ [prefetch] track={track_id}: downloaded preview/truncated "
+                            f"({actual_duration:.1f}s of expected {expected_duration:.1f}s)"
+                        )
+                        try:
+                            Path(local_path).unlink()
+                        except OSError:
+                            pass
+                        await self._set_queue_download_state(track_id, "failed", "SoundCloud вернул короткое превью вместо полного трека")
+                        return None
                 print(f"✅ [prefetch] track={track_id}: audio valid ({v.get('duration', '?')}s {v.get('codec')})")
             except Exception as ve:
                 print(f"⚠️ [prefetch] track={track_id}: validation error: {ve}")
@@ -231,12 +294,48 @@ class RoomManager:
             print(f"✅ [prefetch] track {track_id} cached locally (+{elapsed:.0f}ms)")
             if saved and saved["thumb"]:
                 await self._broadcast_thumbnail(saved["room_id"], track_id, saved["thumb"])
+            await self._set_queue_download_state(track_id, "ready")
             return local_path
+        except asyncio.TimeoutError:
+            print(f"❌ [prefetch] track {track_id}: download timeout")
+            await self._set_queue_download_state(track_id, "failed", "Загрузка превысила лимит времени")
+            return None
         except Exception as e:
             print(f"❌ [prefetch] track {track_id} error: {e}")
+            await self._set_queue_download_state(track_id, "failed", "Ошибка загрузки трека")
             return None
         finally:
             self._downloading.discard(track_id)
+
+    async def _set_queue_download_state(self, track_id: int, state: str, error: str = ""):
+        """Persist and broadcast the download state of a room queue item."""
+        from app.database.session import SessionLocal
+        from app.database.models import RoomTrack
+
+        def _update():
+            db = SessionLocal()
+            try:
+                track = db.query(RoomTrack).filter(RoomTrack.id == track_id).first()
+                if not track:
+                    return None
+                track.queue_state = state
+                room_id = track.room_id
+                db.commit()
+                return room_id
+            finally:
+                db.close()
+
+        room_id = await asyncio.to_thread(_update)
+        if room_id:
+            try:
+                from app.websocket.manager import manager
+                await manager.broadcast_event(room_id, "queue_item_updated", {
+                    "track_id": track_id,
+                    "queue_state": state,
+                    "error": error,
+                })
+            except Exception:
+                pass
 
     async def prefetch_room_files(
         self, room_id: int, db_session_factory, soundcloud_client
@@ -278,14 +377,6 @@ class RoomManager:
     # ──────────────────────────────────────────────────────────────────── #
     #  Broadcast loop                                                      #
     # ──────────────────────────────────────────────────────────────────── #
-
-    async def _prepare_room_voice_sequence(self, bc: RoomState, room_id: int):
-        voice_sequence = await build_room_voice_sequence(room_id)
-        bc.set_voice_insert_queue(
-            voice_sequence,
-            get_room_voice_sequence_signature(room_id),
-        )
-        return voice_sequence
 
     async def _broadcast_loop(
         self,
@@ -350,26 +441,6 @@ class RoomManager:
             finally:
                 db.close()
 
-        def _count_remaining(current_track_id: int) -> int:
-            db = db_session_factory()
-            try:
-                cur = db.query(RoomTrack).filter(RoomTrack.id == current_track_id).first()
-                if not cur:
-                    return 0
-                if cur.order is not None:
-                    return (
-                        db.query(RoomTrack)
-                        .filter(RoomTrack.room_id == room_id, RoomTrack.order >= cur.order)
-                        .count()
-                    )
-                return (
-                    db.query(RoomTrack)
-                    .filter(RoomTrack.room_id == room_id, RoomTrack.id >= current_track_id)
-                    .count()
-                )
-            finally:
-                db.close()
-
         print(f"🔄 Room {room_id}: broadcast loop started")
         last_track_id = None
         consecutive_skips = 0
@@ -393,15 +464,6 @@ class RoomManager:
                 bc.skip_event.clear()
 
                 print("[TRACK START]", track_id)
-
-                # voice prewarm если очередь к концу
-                try:
-                    remaining = await asyncio.to_thread(_count_remaining, track_id)
-                    if remaining <= 5:
-                        from app.voice_inserts.queue import on_queue_change
-                        asyncio.create_task(on_queue_change(room_id, remaining))
-                except Exception as e:
-                    print(f"⚠️ [voice] queue warmup check failed: {e}")
 
                 # Гарантируем, что у нас локальный файл
                 local_path = state["stream_url"]
@@ -463,10 +525,7 @@ class RoomManager:
                     await asyncio.sleep(1)
                     continue
 
-                # Трек закончился штатно → проигрываем готовые voice inserts.
                 print("[TRACK END]", track_id)
-                await self._play_voice_inserts(bc, room_id, track_id)
-
                 advanced = await advance_track(room_id, db_session_factory)
                 if not advanced:
                     bc.running = False
@@ -484,45 +543,6 @@ class RoomManager:
         bc.running = False
         await bc.broadcast_end()
         print(f"🔇 Room {room_id}: broadcast loop ended")
-
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Voice inserts playback                                              #
-    # ──────────────────────────────────────────────────────────────────── #
-
-    async def _play_voice_inserts(self, bc: RoomState, room_id: int, just_played_track_id: int):
-        """Между треками — проигрываем уже подготовленные inserts."""
-        inserts = bc.consume_voice_inserts(just_played_track_id)
-        if not inserts:
-            return
-
-        print("[INSERT QUEUE SIZE]", len(inserts))
-        print(f"🗣️  [voice] room {room_id}: playing {len(inserts)} inserts")
-        for ins in inserts:
-            audio_path = getattr(ins, "audio_path", None) or (
-                ins.get("audio_path") if isinstance(ins, dict) else None
-            )
-            insert_id = getattr(ins, "id", None) or (
-                ins.get("id") if isinstance(ins, dict) else None
-            )
-            print("[INSERT PLAY]", insert_id)
-            if not audio_path or not os.path.isfile(audio_path):
-                print(f"⚠️ [voice] insert {insert_id}: file missing ({audio_path})")
-                continue
-
-            try:
-                await self._broadcast_insert_event(room_id, insert_id, "playing")
-                result = await stream_ffmpeg(bc, audio_path)
-                if result is False:
-                    return
-                if insert_id is not None:
-                    try:
-                        from app.voice_inserts.queue import mark_insert_played
-                        await mark_insert_played(insert_id)
-                    except Exception as e:
-                        print(f"⚠️ [voice] mark_insert_played({insert_id}) failed: {e}")
-                await self._broadcast_insert_event(room_id, insert_id, "played")
-            except Exception as e:
-                print(f"⚠️ [voice] insert {insert_id} playback error: {e}")
 
     # ──────────────────────────────────────────────────────────────────── #
     #  Helpers                                                             #
@@ -558,18 +578,5 @@ class RoomManager:
             }))
         except Exception as e:
             print(f"⚠️ thumbnail broadcast failed: {e}")
-
-    async def _broadcast_insert_event(self, room_id: int, insert_id, status: str):
-        import json
-        try:
-            from app.websocket.manager import manager as _mgr
-            await _mgr.broadcast(room_id, json.dumps({
-                "type": "voice_insert_status",
-                "insert_id": insert_id,
-                "status": status,
-            }))
-        except Exception:
-            pass
-
 
 room_manager = RoomManager()

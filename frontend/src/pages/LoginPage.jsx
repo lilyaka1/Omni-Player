@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 
 function extractErrorMessage(payload, fallback) {
   if (!payload) return fallback;
@@ -29,8 +30,9 @@ function extractErrorMessage(payload, fallback) {
 }
 
 export default function LoginPage() {
+  const navigate = useNavigate();
   const [tab, setTab] = useState('login');
-  const [darkMode, setDarkMode] = useState(localStorage.getItem('theme') === 'dark');
+  const [darkMode, setDarkMode] = useState(localStorage.getItem('theme') !== 'light');
 
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -61,7 +63,7 @@ export default function LoginPage() {
     fetch('/auth/me', { headers: { Authorization: `Bearer ${token}` } })
       .then((res) => {
         if (res.ok) {
-          window.location.href = '/';
+          navigate('/');
           return;
         }
         localStorage.removeItem('token');
@@ -105,7 +107,7 @@ export default function LoginPage() {
 
       localStorage.setItem('token', data.access_token);
       localStorage.setItem('access_token', data.access_token);
-      window.location.href = '/';
+      navigate('/');
     } catch {
       setLoginError('Ошибка сети, попробуйте позже');
     } finally {
@@ -128,7 +130,7 @@ export default function LoginPage() {
       if (response.ok && data.access_token) {
         localStorage.setItem('token', data.access_token);
         localStorage.setItem('access_token', data.access_token);
-        window.location.href = '/';
+        navigate('/');
         return;
       }
       setRegisterError('Аккаунт создан! Войдите вручную.');

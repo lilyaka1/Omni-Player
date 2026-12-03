@@ -15,6 +15,10 @@
   margin: 0 auto;
 }
 
+.room-page.room-page-hidden {
+  display: none !important;
+}
+
 /* ---- Left column ---- */
 .room-left {
   display: flex;
@@ -472,7 +476,7 @@
     0 2px 8px rgba(0,0,0,0.07),
     inset 0 1px 0 rgba(255,255,255,0.22);
   transition: all 0.22s ease;
-  cursor: pointer;
+  cursor: default;
 }
 .queue-item:hover {
   background: rgba(255,255,255,0.16);

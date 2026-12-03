@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { getToken, clearToken } from '../utils/auth';
 import { showToast } from '../utils/toast';
 
 export default function Sidebar({ activePage, onPageChange }) {
+  const navigate = useNavigate();
   const token = getToken();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [rooms, setRooms] = useState([]);
@@ -70,7 +72,7 @@ export default function Sidebar({ activePage, onPageChange }) {
     home: '/',
     search: '/',
     rooms: '/',
-    genres: '/',
+    playlists: '/',
     profile: '/profile',
     player: '/player',
     live: '/live',
@@ -83,18 +85,14 @@ export default function Sidebar({ activePage, onPageChange }) {
     // Pages that have their own route should always navigate via href
     const externalPages = ['player', 'live', 'room', 'profile'];
     if (externalPages.includes(page)) {
-      if (window.location.pathname !== href) {
-        window.location.href = href;
-      }
+      if (window.location.pathname !== href) navigate(href);
       return;
     }
     if (onPageChange) {
       onPageChange(page);
       return;
     }
-    if (window.location.pathname !== href) {
-      window.location.href = href;
-    }
+    if (window.location.pathname !== href) navigate(href);
   };
 
   return (
@@ -122,8 +120,8 @@ export default function Sidebar({ activePage, onPageChange }) {
             <i className="fa-solid fa-door-open" /> Комнаты
             {rooms.length > 0 && <span className="count-badge glass-flat">{rooms.length}</span>}
           </button>
-          <button className={`nav-item ${activePage === 'genres' ? 'active' : ''}`} onClick={() => handleNav('genres')}>
-            <i className="fa-solid fa-layer-group" /> Жанры
+          <button className={`nav-item ${activePage === 'playlists' ? 'active' : ''}`} onClick={() => handleNav('playlists')}>
+            <i className="fa-solid fa-list-ul" /> Плейлисты
           </button>
           <button className={`nav-item ${activePage === 'player' ? 'active' : ''}`} onClick={() => handleNav('player')}>
             <i className="fa-solid fa-bookmark" /> Моя медиотека
@@ -140,7 +138,7 @@ export default function Sidebar({ activePage, onPageChange }) {
                       style={{ all: 'unset', display: 'flex', alignItems: 'center', gap: 10, flex: 1, cursor: 'pointer' }}
                       onClick={() => {
                         setSidebarOpen(false);
-                        window.location.href = `/user?room_id=${room.id}`;
+                        navigate(`/user?room_id=${room.id}`);
                       }}
                     >
                       <i className="fa-solid fa-music" />
@@ -179,12 +177,12 @@ export default function Sidebar({ activePage, onPageChange }) {
                 <div className="name">{currentUser.username}</div>
                 <div className="role">{currentUser.is_admin ? 'Администратор' : 'Пользователь'}</div>
               </div>
-              <button className="logout-btn" title="Выйти" onClick={(e) => { e.stopPropagation(); clearToken(); window.location.href = '/login'; }}>
+              <button className="logout-btn" title="Выйти" onClick={(e) => { e.stopPropagation(); clearToken(); navigate('/login'); }}>
                 <i className="fa-solid fa-right-from-bracket" />
               </button>
             </div>
           ) : (
-            <button className="nav-item" onClick={() => { window.location.href = '/login'; }}>
+            <button className="nav-item" onClick={() => navigate('/login')}>
               <i className="fa-solid fa-right-to-bracket" /> Войти
             </button>
           )}

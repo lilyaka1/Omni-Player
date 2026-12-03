@@ -1,7 +1,12 @@
+import { getImageUrl } from '../utils/image';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { authFetch, clearToken, getToken } from '../utils/auth';
 import { showToast } from '../utils/toast';
+import { notifyTrackAction } from '../utils/trackActions';
 import { formatTime } from '../utils/format';
+import AudioManager from '../utils/AudioManager';
+import QueueStore from '../utils/QueueStore';
 import { SkeletonProfileCard, SkeletonCardGrid } from '../components/Skeleton';
 import Sidebar from '../components/Sidebar';
 
@@ -18,6 +23,7 @@ function getProfileTargetFromUrl() {
 }
 
 export default function ProfilePage() {
+  const navigate = useNavigate();
   const token = getToken();
   const fileInputRef = useRef(null);
   const target = useMemo(() => getProfileTargetFromUrl(), []);
@@ -32,12 +38,130 @@ export default function ProfilePage() {
   const [editForm, setEditForm] = useState({ display_name: '', bio: '', location: '', website: '' });
   const [savingProfile, setSavingProfile] = useState(false);
   const [avatarUploading, setAvatarUploading] = useState(false);
+  const [editingPlaylist, setEditingPlaylist] = useState(null);
+  const [playlistName, setPlaylistName] = useState('');
+  const [playlistIsPublic, setPlaylistIsPublic] = useState(false);
+  const [playlistBusy, setPlaylistBusy] = useState(false);
 
   const isOwnProfile = !!profile && !!me && profile.id === me.id;
 
+  async function playPlaylist(playlist) {
+    try {
+      const response = await authFetch(`/api/player/playlists/${playlist.id}/tracks`);
+      if (response.status === 404) {
+        notifyTrackAction('playlistNotFound');
+        return;
+      }
+      if (response.status === 403) {
+        notifyTrackAction('playlistForbidden');
+        return;
+      }
+      if (!response.ok) {
+        notifyTrackAction('playlistError');
+        return;
+      }
+      const result = await response.json();
+      if (!result.tracks?.length) {
+        notifyTrackAction('playbackEmptyPlaylist');
+        return;
+      }
+
+      const playableTracks = result.tracks
+        .filter((track) => (
+          track.in_library
+          && track.processing_status === 'ready'
+          && (track.local_file_path || track.source === 'local' || track.stream_url)
+        ))
+        .map((track) => ({
+          ...track,
+          playUrl: `/api/player/audio/${track.id}?token=${encodeURIComponent(token || '')}`,
+          status: 'ready',
+        }));
+      if (!playableTracks.length) {
+        const hasPending = result.tracks.some((track) => (
+          track.in_library && track.processing_status !== 'ready'
+        ));
+        notifyTrackAction(hasPending ? 'playbackLoading' : 'playbackUnavailable');
+        return;
+      }
+
+      QueueStore.setQueue(playableTracks);
+      QueueStore.setCurrentIndex(0);
+      AudioManager.loadTrack(playableTracks[0]);
+      const started = await AudioManager.play();
+      if (started) notifyTrackAction('playbackStarted');
+      else notifyTrackAction(navigator.onLine ? 'playbackLoadError' : 'playbackOffline');
+    } catch {
+      notifyTrackAction('playbackOffline');
+    }
+  }
+
+  async function savePlaylist() {
+    const name = playlistName.trim();
+    if (!name) {
+      notifyTrackAction('playlistNameEmpty');
+      return;
+    }
+    setPlaylistBusy(true);
+    try {
+      const response = await authFetch(`/api/player/playlists/${editingPlaylist.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, is_public: playlistIsPublic }),
+      });
+      if (response.status === 409) {
+        notifyTrackAction('playlistNameExists');
+        return;
+      }
+      if (response.status === 404) {
+        notifyTrackAction('playlistNotFound');
+        return;
+      }
+      if (response.status === 403) {
+        notifyTrackAction('playlistForbidden');
+        return;
+      }
+      if (!response.ok) {
+        notifyTrackAction('playlistError');
+        return;
+      }
+      const updated = await response.json();
+      setPlaylists((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setEditingPlaylist(null);
+      notifyTrackAction('playlistSaved');
+    } catch {
+      notifyTrackAction('playbackOffline');
+    } finally {
+      setPlaylistBusy(false);
+    }
+  }
+
+  async function deletePlaylist(playlist) {
+    if (!isOwnProfile || !window.confirm(`Удалить плейлист «${playlist.name}»?`)) return;
+    try {
+      const response = await authFetch(`/api/player/playlists/${playlist.id}`, { method: 'DELETE' });
+      if (response.status === 404) {
+        notifyTrackAction('playlistNotFound');
+        return;
+      }
+      if (response.status === 403) {
+        notifyTrackAction('playlistForbidden');
+        return;
+      }
+      if (!response.ok) {
+        notifyTrackAction('playlistError');
+        return;
+      }
+      setPlaylists((current) => current.filter((item) => item.id !== playlist.id));
+      notifyTrackAction('playlistDeleted');
+    } catch {
+      notifyTrackAction('playbackOffline');
+    }
+  }
+
   useEffect(() => {
     if (!token && !target.username && !target.userId) {
-      window.location.replace('/login');
+      navigate('/login', { replace: true });
       return;
     }
     bootstrap();
@@ -62,7 +186,7 @@ export default function ProfilePage() {
       } else if (target.userId) {
         url = `/api/profiles/${target.userId}`;
       } else if (!myData) {
-        window.location.replace('/login');
+        navigate('/login', { replace: true });
         return;
       }
 
@@ -163,7 +287,7 @@ export default function ProfilePage() {
   function logout() {
     if (!window.confirm('Выйти из аккаунта?')) return;
     clearToken();
-    window.location.replace('/login');
+    navigate('/login', { replace: true });
   }
 
   if (loading) {
@@ -192,7 +316,7 @@ export default function ProfilePage() {
           <div className="profile-page">
             <div className="glass glass-primary profile-card" style={{ textAlign: 'center' }}>
               <div className="empty-state"><i className="fa-solid fa-user-slash" /><p>Пользователь не найден</p></div>
-              <button className="btn btn-accent" onClick={() => (window.location.href = '/')}>На главную</button>
+              <button className="btn btn-accent" onClick={() => navigate('/')}>На главную</button>
             </div>
           </div>
         </main>
@@ -207,7 +331,6 @@ export default function ProfilePage() {
       <div className="app-shell">
         <Sidebar activePage="profile" />
         <main className="main-content">
-          <div id="toast-container" />
           <div className="page-section active">
             <div className="profile-page">
           {/* ───── Шапка профиля ───── */}
@@ -279,12 +402,12 @@ export default function ProfilePage() {
           <div className="profile-badges" style={{ marginBottom: 6 }}>
             {profile.role && <span className="badge glass-tertiary"><i className="fa-solid fa-shield-halved" /> {profile.role}</span>}
             <span className="badge glass-tertiary"><i className="fa-solid fa-heart" /> {profile.stats?.likes ?? likes.length}</span>
-            <span className="badge glass-tertiary"><i className="fa-solid fa-list-music" /> {profile.stats?.playlists ?? playlists.length}</span>
+            <span className="badge glass-tertiary"><i className="fa-solid fa-list-ul" /> {profile.stats?.playlists ?? playlists.length}</span>
           </div>
 
           <div className="profile-actions" style={{ flexWrap: 'wrap' }}>
-            <button className="btn" onClick={() => (window.location.href = '/')}><i className="fa-solid fa-door-open" /> Комнаты</button>
-            <button className="btn" onClick={() => (window.location.href = '/player')}><i className="fa-solid fa-music" /> Локальный плеер</button>
+            <button className="btn" onClick={() => navigate('/')}><i className="fa-solid fa-door-open" /> Комнаты</button>
+            <button className="btn" onClick={() => navigate('/player')}><i className="fa-solid fa-music" /> Локальный плеер</button>
             {isOwnProfile && (
               <button className="btn" style={{ color: '#ff5050', borderColor: 'rgba(255,80,80,0.3)' }} onClick={logout}>
                 <i className="fa-solid fa-right-from-bracket" /> Выйти
@@ -308,7 +431,7 @@ export default function ProfilePage() {
               onClick={() => setTab('playlists')}
               style={{ flex: 1, outline: tab === 'playlists' ? '2px solid var(--accent, #6c63ff)' : 'none' }}
             >
-              <i className="fa-solid fa-list-music" /> Плейлисты <span className="badge glass-flat" style={{ marginLeft: 6 }}>{playlists.length}</span>
+              <i className="fa-solid fa-list-ul" /> Плейлисты <span className="badge glass-flat" style={{ marginLeft: 6 }}>{playlists.length}</span>
             </button>
           </div>
 
@@ -318,7 +441,7 @@ export default function ProfilePage() {
               {likes.map((t) => (
                 <div className="track-item" key={t.id}>
                   <div className="track-thumb">
-                    {t.thumbnail_url ? <img src={t.thumbnail_url} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
+                    {t.thumbnail_url ? <img src={getImageUrl(t.thumbnail_url)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
                   </div>
                   <div className="track-item-body">
                     <div className="track-item-title">{t.title || 'Без названия'}</div>
@@ -337,13 +460,13 @@ export default function ProfilePage() {
 
           {tab === 'playlists' && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 14 }}>
-              {!playlists.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-list-music" /><p>Плейлистов пока нет</p></div>}
+              {!playlists.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-list-ul" /><p>Плейлистов пока нет</p></div>}
               {playlists.map((p) => (
                 <div key={p.id} className="glass glass-tertiary" style={{ padding: 12, borderRadius: 12 }}>
                   <div style={{ width: '100%', aspectRatio: '1/1', borderRadius: 10, overflow: 'hidden', background: 'rgba(255,255,255,0.04)', marginBottom: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     {p.thumbnail
-                      ? <img src={p.thumbnail} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                      : <i className="fa-solid fa-list-music" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
+                      ? <img src={getImageUrl(p.thumbnail)} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      : <i className="fa-solid fa-list-ul" style={{ fontSize: '1.6rem', opacity: 0.6 }} />}
                   </div>
                   <div style={{ fontWeight: 600, fontSize: '0.92rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {p.name}
@@ -351,6 +474,38 @@ export default function ProfilePage() {
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                     {p.is_album ? 'Альбом' : 'Плейлист'} · {p.track_count || 0} треков
                   </div>
+                  {isOwnProfile && (
+                    <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        onClick={() => playPlaylist(p)}
+                        aria-label={`Воспроизвести плейлист ${p.name}`}
+                      >
+                        <i className="fa-solid fa-play" /> Слушать
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        onClick={() => {
+                          setEditingPlaylist(p);
+                          setPlaylistName(p.name || '');
+                          setPlaylistIsPublic(!!p.is_public);
+                        }}
+                        aria-label={`Изменить плейлист ${p.name}`}
+                      >
+                        <i className="fa-solid fa-pen" /> Изменить
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        onClick={() => deletePlaylist(p)}
+                        aria-label={`Удалить плейлист ${p.name}`}
+                      >
+                        <i className="fa-solid fa-trash-can" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -360,6 +515,43 @@ export default function ProfilePage() {
           </div>
         </main>
       </div>
+
+      {editingPlaylist && (
+        <div
+          className="modal-overlay open"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !playlistBusy) setEditingPlaylist(null);
+          }}
+        >
+          <div className="glass glass-primary modal" role="dialog" aria-modal="true" aria-labelledby="edit-playlist-title">
+            <h3 id="edit-playlist-title" style={{ marginBottom: 16, fontSize: '1rem', fontWeight: 700 }}>Изменить плейлист</h3>
+            <input
+              className="input"
+              maxLength={120}
+              value={playlistName}
+              onChange={(event) => setPlaylistName(event.target.value)}
+              onKeyDown={(event) => { if (event.key === 'Enter' && !playlistBusy) savePlaylist(); }}
+              style={{ marginBottom: 14 }}
+              autoFocus
+            />
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 14, fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+              <input
+                type="checkbox"
+                checked={playlistIsPublic}
+                onChange={(event) => setPlaylistIsPublic(event.target.checked)}
+              />
+              Публичный плейлист — показывать в каталоге
+            </label>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button className="btn btn-accent w-full" disabled={playlistBusy} onClick={savePlaylist}>
+                {playlistBusy ? 'Сохраняем…' : 'Сохранить'}
+              </button>
+              <button className="btn w-full" disabled={playlistBusy} onClick={() => setEditingPlaylist(null)}>Отмена</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ───── Edit profile modal ───── */}
       {editing && (

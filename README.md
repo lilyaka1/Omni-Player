@@ -10,215 +10,157 @@
 [![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://docker.com)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-[🚀 Демо](#запуск-проекта) • [📖 Документация](#документация-api) • [🧪 Тесты](backend/tests)
+[Запуск](#запуск-в-docker) · [Возможности](#возможности) · [Тесты](#тестирование) · [API](#api-и-документация)
 
 </div>
 
 ---
 
-## ✨ О проекте
+## О проекте
 
-**Omni Player** — веб-приложение для организации совместного прослушивания музыки. Создавайте комнаты, приглашайте друзей, управляйте общей очередью треков и наслаждайтесь синхронным воспроизведением с встроенным чатом.
+**Omni Player** — веб-приложение на React и FastAPI для личной музыкальной библиотеки и совместного прослушивания в комнатах. Состояние комнат и воспроизведение синхронизируются через WebSocket.
 
-### 🔥 Ключевые возможности
+## Возможности
 
-| Функция                            | Описание                                                                                                                      |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| 🎵**Загрузка треков** | Личная библиотека + поиск через SoundCloud/YouTube                                                          |
-| 🏠**Комнаты**                | Публичные и приватные (с паролем) комнаты для совместного прослушивания |
-| ⏯️**Синхронизация**  | WebSocket-синхронизация воспроизведения с задержкой < 1 сек                                  |
-| 💬**Чат**                        | Текстовый чат в реальном времени с модерацией                                                  |
-| 🎤**Voice Inserts**                 | TTS-анонсы и RVC-обработка голоса                                                                               |
-| 📱**Адаптивный UI**       | Современный интерфейс на React + TailwindCSS                                                                    |
+- **Библиотека:** поиск и загрузка треков, избранное, плейлисты и редактирование личных метаданных.
+- **Тексты песен:** общий синхронизированный текст из LRCLIB и личный `.lrc`, который имеет приоритет; удаление личного текста возвращает общий, если он найден.
+- **Музыкальные комнаты:** публичные и приватные комнаты, чат и общая очередь треков.
+- **Поиск для комнаты:** находится на странице Live (`/live?room_id=<id>`). В очередь предлагаются только треки SoundCloud с подтверждённым progressive-аудиопотоком; доступность проверяется повторно при добавлении. Это техническая проверка потока, а не проверка лицензии или прав.
+- **Постоянный мини-плеер:** личное воспроизведение продолжается при переходах по приложению. В комнате кнопка в мини-плеере отключает или подключает только локальный источник звука и не ставит общую комнату на паузу. Управление общим воспроизведением комнаты доступно на странице Live.
+- **Уведомления:** единые закрываемые уведомления об успешных действиях, предупреждениях и ошибках.
+- **Системное управление:** Media Session передаёт поддерживаемые команды и метаданные системным панелям и мультимедийным клавишам. Отдельного интерфейса Picture-in-Picture нет.
 
----
+## Стек
 
-## 🏗️ Архитектура
+- **Backend:** Python 3.10, FastAPI, SQLAlchemy
+- **Frontend:** React 18, Vite 5, CSS
+- **Хранилище:** PostgreSQL 15
+- **Разработка и запуск:** Docker Compose
 
-```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│   React     │◄────┤   FastAPI   │◄────┤  PostgreSQL │
-│   SPA       │ WS  │   Backend   │     │    + SQLAlchemy
-└─────────────┘     └─────────────┘     └─────────────┘
-                          │
-                    ┌─────┴─────┐
-                    │  WebSocket │
-                    │  Gateway   │
-                    └─────────────┘
-```
+## Запуск в Docker
 
-**Стек технологий:**
-
-- **Backend:** `FastAPI` • `Python 3.11+` • `SQLAlchemy` • `Alembic`
-- **Frontend:** `React 18` • `Vite` • `TailwindCSS`
-- **База данных:** `PostgreSQL 15`
-- **Инфраструктура:** `Docker` • `Docker Compose`
-- **Медиа:** `FFmpeg` • `yt-dlp` • `HLS Streaming`
-
----
-
-## 🚀 Запуск проекта
-
-### Быстрый старт (Docker Compose)
+Нужны Docker и Docker Compose.
 
 ```bash
-# Клонировать репозиторий
 git clone https://github.com/lilyaka1/Omni-Player.git
 cd Omni-Player
+cp backend/.env.example backend/.env
+```
 
-# Запуск всего стека
+Перед запуском задайте собственный `SECRET_KEY` в `backend/.env`. Для поиска через spotDL заполните `SPOTIFY_CLIENT_ID` и `SPOTIFY_CLIENT_SECRET`; без них приложение может работать, но этот источник поиска будет недоступен.
+
+Создайте таблицы и запустите приложение:
+
+```bash
+docker compose up -d db
+docker compose run --build --rm backend python init_db.py
 docker compose up --build
 ```
 
-- 🌐 **Frontend:** http://localhost:5173
-- 🔧 **Backend API:** http://localhost:3000
-- 📚 **API Docs:** http://localhost:3000/docs
+После запуска:
 
-### Локальная разработка
+| Сервис | Адрес |
+| --- | --- |
+| Frontend | <http://localhost:5173> |
+| Backend health | <http://localhost:3000/health> |
+| API docs | <http://localhost:3000/docs> |
+| ReDoc | <http://localhost:3000/redoc> |
+
+Чтобы остановить сервисы, нажмите `Ctrl+C` или выполните `docker compose down`. Данные PostgreSQL хранятся в Docker volume `postgres_data`.
+
+## Локальная разработка
+
+Для локального запуска frontend и backend используйте PostgreSQL из Compose и установите backend URL в `backend/.env` на адрес, доступный с хоста:
+
+```env
+DATABASE_URL=postgresql+psycopg://user:password@localhost:5434/omni_player
+```
 
 ```bash
-# === Backend ===
+# Терминал 1: база данных и backend
+docker compose up -d db
 cd backend
-python3 -m venv venv
-source venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-
-# Настройка БД (PostgreSQL)
-cp .env.example .env
-alembic upgrade head
-
-# Запуск
+python init_db.py
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-
-# === Frontend ===
-cd ../frontend
-npm install
-npm run dev
 ```
-
----
-
-## 🧪 Тестирование
 
 ```bash
-# Запуск всех тестов
-make test
-
-# Покрытие кода
-make test-coverage
-
-# Только auth тесты
-make test-auth
-
-# Только API тесты
-make test-api
+# Терминал 2: frontend
+cd frontend
+npm ci
+VITE_API_TARGET=http://localhost:8000 npm run dev
 ```
 
----
+Frontend будет доступен на <http://localhost:5173>, backend — на <http://localhost:8000>.
 
-## 📡 Роутеры API
+## Тексты и личные метаданные
 
-| Модуль | Путь          | Описание                                      |
-| ------------ | ----------------- | ----------------------------------------------------- |
-| 🔐 Auth      | `/api/auth`     | JWT авторизация и регистрация  |
-| 🏠 Rooms     | `/api/rooms`    | Управление комнатами               |
-| 🎵 Tracks    | `/api/tracks`   | Загрузка и поиск треков           |
-| ▶️ Player  | `/api/player`   | Управление воспроизведением |
-| 👤 Profiles  | `/api/profiles` | Профили пользователей             |
-| 🎤 Voice     | `/api/voice`    | TTS и RVC интеграция                       |
-| 📡 WebSocket | `/ws`           | Real-time коммуникации                    |
-| 🎬 Stream    | `/api/stream`   | HLS аудио стриминг                       |
+В медиатеке (`/player`) можно открыть Lyrics: приложение ищет синхронизированный текст в [LRCLIB](https://lrclib.net/docs) и сохраняет общий результат в `track_lyrics`. API не требует ключа; отсутствие платы за API не означает лицензию на тексты песен.
 
----
+Для трека из библиотеки можно загрузить личный `.lrc` (UTF-8, до 1 МБ). Также отдельно для пользователя хранятся название, исполнитель, альбом, жанр, год и обложка. Пока личное поле не задано, показывается исходное значение трека. Удаление личного LRC или переопределения метаданных возвращает исходное/общее значение; удаление трека из библиотеки удаляет его личные переопределения.
 
-## 📖 Документация API
+При первом создании БД таблицы создаются командой `python init_db.py` из `backend` (или командой Docker из инструкции выше). Скрипт создаёт отсутствующие таблицы, не изменяя существующие.
 
-После запуска backend:
+## Тестирование
 
-- **Swagger UI:** http://localhost:3000/docs
-- **ReDoc:** http://localhost:3000/redoc
-
----
-
-## 🛠️ Makefile команды
+Frontend-тесты и production-сборка:
 
 ```bash
-make help          # Справка по командам
-make venv          # Создать виртуальное окружение
-make install-dev   # Установить dev-зависимости
-make test          # Запуск всех тестов
-make test-coverage # Тесты с покрытием
-make ingest-once   # Запуск ingest worker (разово)
-make ingest-loop   # Запуск ingest worker (цикл)
-make clean         # Очистка окружения
+cd frontend
+npm ci
+npm test
+npm run build
 ```
 
----
+Backend-тесты из корня репозитория:
 
-## 📁 Структура проекта
-
-```
-Omni-Player/
-├── 📂 backend/                 # FastAPI backend
-│   ├── app/
-│   │   ├── main.py            # Точка входа
-│   │   ├── domains/           # Auth, Rooms, Tracks, Profiles
-│   │   ├── playback/          # Синхронизация, контроллер
-│   │   ├── room/              # Менеджер, очередь, HLS
-│   │   ├── websocket/         # WebSocket handlers
-│   │   ├── stream/            # HLS стриминг
-│   │   └── voice_inserts/     # TTS + RVC
-│   ├── tests/                 # 15+ тестовых модулей
-│   └── requirements.txt
-│
-├── 📂 frontend/               # React SPA
-│   ├── src/
-│   │   ├── pages/             # Home, Room, Library, Live, Profile
-│   │   ├── components/        # Player, Queue, Chat, Search
-│   │   ├── styles/            # Tailwind + кастомные CSS
-│   │   └── utils/             # AudioManager, Auth, WebSocket
-│   └── package.json
-│
-├── 📂 scripts/                # Dev скрипты
-├── docker-compose.yml         # Полный стек
-├── Makefile                   # Dev команды
-└── README.md                  # Вы здесь ✨
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements-dev.txt
+PYTHONPATH=backend python -m pytest backend/tests/ -v --tb=short
 ```
 
----
+Backend-тесты используют отдельную SQLite-базу в `/tmp` и не должны подключаться к рабочей базе из переменных окружения.
 
-## 🗃️ База данных
+## API и документация
 
-**Ключевые сущности:**
+После запуска backend документация Swagger доступна на `/docs`, ReDoc — на `/redoc`.
 
-- `users` — пользователи (JWT, роли)
-- `rooms` — комнаты (владелец, пароль, состояние)
-- `tracks` — метаданные треков (источник, длительность)
-- `queue_items` — очередь воспроизведения
-- `messages` — чат комнаты
+| Область | Префикс |
+| --- | --- |
+| Авторизация | `/auth` |
+| Комнаты | `/rooms` |
+| Поиск треков и аудиопотоки | `/stream` |
+| Управление плеером | `/api/player` |
+| Профили | `/api/profiles` |
+| WebSocket | `/ws` |
 
----
+## Структура проекта
 
-## 🔮 Roadmap
+```text
+backend/
+├── app/
+│   ├── domains/       # Авторизация, комнаты, треки и профили
+│   ├── playback/      # Синхронизация и логика воспроизведения
+│   ├── stream/        # Аудиопотоки и состояние очереди
+│   └── websocket/     # Комнатные WebSocket-события
+└── tests/
 
-- [ ] Плавающая калибровка пинга для точной синхронизации
-- [ ] Балансировка нагрузки и кластеризация WebSocket
-- [ ] Социальные функции: профили, рекомендации, подписки
-- [ ] Мобильное приложение (React Native)
-- [ ] Интеграция с Spotify/Apple Music API
+frontend/
+└── src/
+    ├── components/    # Плеер, поиск, очередь, тексты и уведомления
+    ├── hooks/
+    ├── pages/
+    └── utils/         # AudioManager, Media Session, LRC, очередь и действия
 
----
+docker-compose.yml
+Makefile
+```
 
-## 📄 Лицензия
+## Лицензия
 
-Распространяется под лицензией MIT. См. [LICENSE](LICENSE) для подробностей.
-
----
-
-<div align="center">
-
-**Made with ❤️ for music lovers**
-
-[⭐ Star this repo](https://github.com/lilyaka1/Omni-Player) if you like it!
-
-</div>
+Распространяется под лицензией MIT. Подробности — в файле [LICENSE](LICENSE).

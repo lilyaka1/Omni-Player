@@ -1,36 +1,68 @@
-import { useState, useCallback } from 'react';
-import { authFetch } from '../utils/auth';
+import { useState, useCallback, useEffect } from 'react';
+import { authFetch, getToken } from '../utils/auth';
 import { showToast } from '../utils/toast';
 import QueueStore from '../utils/QueueStore';
+
+const libraryCache = new Map();
+const libraryRequests = new Map();
 
 /**
  * Хук для управления библиотекой треков
  * Обрабатывает загрузку, добавление, удаление и обновление треков
  */
 export default function useLibraryData() {
-  const [libraryTracks, setLibraryTracks] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const token = getToken();
+  const cachedLibrary = token ? libraryCache.get(token) : null;
+  const [libraryTracks, setLibraryTracks] = useState(() => cachedLibrary?.tracks || []);
+  const [loading, setLoading] = useState(() => !cachedLibrary?.loaded);
   const [redownloadingId, setRedownloadingId] = useState(null);
   const [downloadsDir, setDownloadsDir] = useState('');
   const [downloadsPath, setDownloadsPath] = useState('');
+
+  useEffect(() => {
+    if (!token) return;
+    const cached = libraryCache.get(token);
+    if (cached?.loaded) {
+      libraryCache.set(token, {
+        ...cached,
+        tracks: libraryTracks.filter((track) => !track?._isOptimistic),
+      });
+    }
+  }, [libraryTracks, token]);
 
   /**
    * Загрузка библиотеки треков с сервера
    */
   const loadLibrary = useCallback(async () => {
-    setLoading(true);
+    const currentToken = getToken();
+    if (!currentToken) return;
+
+    const cached = libraryCache.get(currentToken);
+    if (!cached?.loaded) setLoading(true);
+    let request;
     try {
-      const response = await authFetch('/api/player/library');
-      if (!response.ok) {
-        throw new Error('Failed to load library');
+      request = libraryRequests.get(currentToken);
+      if (!request) {
+        request = (async () => {
+          const response = await authFetch('/api/player/library');
+          if (!response.ok) {
+            throw new Error('Failed to load library');
+          }
+          const data = await response.json();
+          return data.tracks || [];
+        })();
+        libraryRequests.set(currentToken, request);
       }
-      const data = await response.json();
-      setLibraryTracks(data.tracks || []);
+
+      const tracks = await request;
+      libraryCache.set(currentToken, { tracks, loaded: true });
+      setLibraryTracks(tracks);
     } catch (error) {
       console.error('Error loading library:', error);
       showToast('Ошибка загрузки библиотеки', 'error');
-      setLibraryTracks([]);
+      if (!cached?.loaded) setLibraryTracks([]);
     } finally {
+      if (libraryRequests.get(currentToken) === request) libraryRequests.delete(currentToken);
       setLoading(false);
     }
   }, []);
@@ -351,10 +383,16 @@ export default function useLibraryData() {
       const data = await response.json();
       showToast('Метаданные обновлены', 'success');
       
-      // Обновляем локальное состояние
-      setLibraryTracks(prev =>
-        prev.map(t => (t.id === trackId ? { ...t, ...data.track } : t))
-      );
+      setLibraryTracks((prev) => prev.map((item) => {
+        if (item?.track?.id === trackId) {
+          return { ...item, track: { ...item.track, ...data.track } };
+        }
+        return item?.id === trackId ? { ...item, ...data.track } : item;
+      }));
+      QueueStore.updateTrack(trackId, {
+        ...data.track,
+        thumbnail: data.track.thumbnail_url,
+      });
       
       return data.track;
     } catch (error) {
@@ -387,7 +425,7 @@ export default function useLibraryData() {
     }
 
     const formData = new FormData();
-    formData.append('cover', file);
+    formData.append('file', file);
 
     try {
       const response = await authFetch(`/api/player/library/${trackId}/cover`, {
@@ -403,10 +441,21 @@ export default function useLibraryData() {
       const data = await response.json();
       showToast('Обложка обновлена', 'success');
       
-      // Обновляем локальное состояние
-      setLibraryTracks(prev =>
-        prev.map(t => (t.id === trackId ? { ...t, cover_url: data.cover_url } : t))
-      );
+      setLibraryTracks((prev) => prev.map((item) => {
+        if (item?.track?.id === trackId) {
+          return {
+            ...item,
+            track: { ...item.track, thumbnail_url: data.cover_url },
+          };
+        }
+        return item?.id === trackId
+          ? { ...item, thumbnail: data.cover_url, thumbnail_url: data.cover_url }
+          : item;
+      }));
+      QueueStore.updateTrack(trackId, {
+        thumbnail: data.cover_url,
+        thumbnail_url: data.cover_url,
+      });
       
       return data.cover_url;
     } catch (error) {

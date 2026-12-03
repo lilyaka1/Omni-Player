@@ -1,6 +1,10 @@
+from pathlib import Path
 from typing import Optional
 from pydantic_settings import BaseSettings
 from pydantic import ConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
 
 class Settings(BaseSettings):
     # Application
@@ -26,24 +30,6 @@ class Settings(BaseSettings):
     BUFFER_TIMEOUT: int = 30  # seconds
     FFMPEG_PATH: str = "ffmpeg"
     
-    # Voice inserts
-    TTS_ENABLED: bool = True
-    TTS_MODEL_PATH: Optional[str] = None
-    TTS_MODEL_DIR: Optional[str] = None
-    TTS_AUDIO_DIR: Optional[str] = None
-    TTS_MAX_CONCURRENT: int = 2
-    PIPER_BIN: Optional[str] = None
-    RVC_MODEL_PATH: Optional[str] = None
-    RVC_MODEL_DIR: Optional[str] = None
-    RVC_ENABLED: bool = True
-    RVC_CONFIG_PATH: Optional[str] = None
-    RVC_SPEAKER: int = 0
-    RVC_CACHE_DIR: Optional[str] = None
-    RVC_DEFAULT_PITCH: int = 0
-    RVC_INDEX_RATE: float = 0.75
-    RVC_PROTECT: float = 0.33
-    MAX_CONCURRENT_RVC: int = 2
-
     # HLS
     HLS_ENABLED: bool = True
     HLS_SEGMENT_DURATION: int = 6
@@ -57,11 +43,17 @@ class Settings(BaseSettings):
     MAX_QUEUE_SIZE: int = 50
 
     # Storage
-    DOWNLOADS_DIR: str = "./downloads"
+    DOWNLOADS_DIR: str = str(PROJECT_ROOT / "downloads")
     UPLOADS_DIR: str = "./backend/static/uploads"
     AVATARS_SUBDIR: str = "avatars"
     COVERS_SUBDIR: str = "covers"
     ROOM_COVERS_SUBDIR: str = "room-covers"
+
+    # Personal library only.  The command is executed without a shell in the
+    # user's download directory. It may contain {url} and {output_dir}
+    # placeholders; if {url} is omitted, the Deezer URL is appended.
+    DEEZER_DL_COMMAND: str = "deezer-dl"
+    DEEZER_DL_TIMEOUT_SECONDS: int = 900
 
     model_config = ConfigDict(
         env_file=".env",

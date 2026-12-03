@@ -9,6 +9,7 @@ Provides:
 """
 import os
 import sys
+import tempfile
 import pytest
 from datetime import datetime, timedelta
 from typing import Generator
@@ -20,11 +21,25 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 # Isolate tests from shell/IDE environment before importing app settings.
 os.environ["DEBUG"] = "false"
-os.environ.setdefault("DATABASE_URL", "sqlite:///./backend/test_omni_player.db")
+test_database_path = os.path.join(tempfile.gettempdir(), "omni-player-tests.db")
+os.environ["DATABASE_URL"] = f"sqlite:///{test_database_path}"
 os.environ.setdefault("SECRET_KEY", "test-secret-key")
 
 from app.database.session import SessionLocal, engine, Base
-from app.database.models import User, UserRole, Room, RoomTrack, Track, TrackAsset, PlaybackSession
+from app.database.models import (
+    User,
+    UserRole,
+    Room,
+    RoomTrack,
+    Track,
+    TrackLyrics,
+    TrackAsset,
+    PlaybackSession,
+    UserTrack,
+    UserTrackOverride,
+    Playlist,
+    PlaylistTrack,
+)
 from app.domains.auth.service import AuthService
 from app.main import app
 
@@ -43,7 +58,12 @@ def db_session() -> Generator:
     try:
         session.query(PlaybackSession).delete()
         session.query(RoomTrack).delete()
+        session.query(PlaylistTrack).delete()
+        session.query(Playlist).delete()
         session.query(TrackAsset).delete()
+        session.query(TrackLyrics).delete()
+        session.query(UserTrackOverride).delete()
+        session.query(UserTrack).delete()
         session.query(Track).delete()
         session.query(Room).delete()
         session.query(User).delete()
@@ -54,7 +74,12 @@ def db_session() -> Generator:
         session.rollback()
         session.query(PlaybackSession).delete()
         session.query(RoomTrack).delete()
+        session.query(PlaylistTrack).delete()
+        session.query(Playlist).delete()
         session.query(TrackAsset).delete()
+        session.query(TrackLyrics).delete()
+        session.query(UserTrackOverride).delete()
+        session.query(UserTrack).delete()
         session.query(Track).delete()
         session.query(Room).delete()
         session.query(User).delete()
@@ -74,7 +99,12 @@ def client() -> Generator:
     try:
         session.query(PlaybackSession).delete()
         session.query(RoomTrack).delete()
+        session.query(PlaylistTrack).delete()
+        session.query(Playlist).delete()
         session.query(TrackAsset).delete()
+        session.query(TrackLyrics).delete()
+        session.query(UserTrackOverride).delete()
+        session.query(UserTrack).delete()
         session.query(Track).delete()
         session.query(Room).delete()
         session.query(User).delete()
@@ -89,7 +119,12 @@ def client() -> Generator:
         session.rollback()
         session.query(PlaybackSession).delete()
         session.query(RoomTrack).delete()
+        session.query(PlaylistTrack).delete()
+        session.query(Playlist).delete()
         session.query(TrackAsset).delete()
+        session.query(TrackLyrics).delete()
+        session.query(UserTrackOverride).delete()
+        session.query(UserTrack).delete()
         session.query(Track).delete()
         session.query(Room).delete()
         session.query(User).delete()

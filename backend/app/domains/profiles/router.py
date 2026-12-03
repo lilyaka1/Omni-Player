@@ -92,7 +92,11 @@ class ProfileUpdate(BaseModel):
 
 
 def _serialize_profile(db: Session, user: User) -> dict:
-    likes_count = db.query(UserTrack).filter(UserTrack.user_id == user.id).count()
+    likes_count = (
+        db.query(UserTrack)
+        .filter(UserTrack.user_id == user.id, UserTrack.is_favorite.is_(True))
+        .count()
+    )
     playlists_count = (
         db.query(Playlist).filter(Playlist.owner_id == user.id).count()
     )
@@ -217,7 +221,7 @@ def get_user_likes(
     rows = (
         db.query(Track, UserTrack)
         .join(UserTrack, UserTrack.track_id == Track.id)
-        .filter(UserTrack.user_id == user_id)
+        .filter(UserTrack.user_id == user_id, UserTrack.is_favorite.is_(True))
         .order_by(UserTrack.added_at.desc())
         .all()
     )

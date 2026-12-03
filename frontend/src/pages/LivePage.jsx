@@ -1,6 +1,9 @@
+import { getImageUrl } from '../utils/image';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { clearToken, getToken } from '../utils/auth';
+import { createRoomWebSocket } from '../utils/roomWebSocket';
 import { showToast } from '../utils/toast';
+import { notifyTrackAction } from '../utils/trackActions';
 
 function fmtSec(s) {
   const v = Math.max(0, Math.floor(Number(s) || 0));
@@ -36,7 +39,7 @@ export default function LivePage() {
   const [selectedRoomId, setSelectedRoomId] = useState(initialRoomId || '');
   const [connected, setConnected] = useState(false);
   const [roomStatus, setRoomStatus] = useState('Не подключены');
-  const [broadcastLive, setBroadcastLive] = useState(false);
+  const [isRoomPlaying, setIsRoomPlaying] = useState(false);
   const [statusText, setStatusText] = useState('Статус: не активно');
   const [queue, setQueue] = useState([]);
   const [nowPlayingId, setNowPlayingId] = useState(null);
@@ -47,17 +50,17 @@ export default function LivePage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [addingTrackId, setAddingTrackId] = useState(null);
   const [chatText, setChatText] = useState('');
   const [chatMessages, setChatMessages] = useState([]);
-  const [inserts, setInserts] = useState([]);
-  const [insertText, setInsertText] = useState('');
-  const [insertVoice, setInsertVoice] = useState('en_US-libritts-high');
-  const [insertAfterTrackId, setInsertAfterTrackId] = useState('');
-  const [insertSending, setInsertSending] = useState(false);
-  const [ttsStatus, setTtsStatus] = useState(null);
   const wsRef = useRef(null);
+  const connectedRoomIdRef = useRef(null);
   const dragSourceIdRef = useRef(null);
   const lastRoomStateRef = useRef(null);
+  const connectionEstablishedRef = useRef(false);
+  const intentionalCloseRef = useRef(false);
+  const connectionGenerationRef = useRef(0);
+  const pendingMoveToFirstRef = useRef(false);
 
   useEffect(() => {
     // Всегда загружаем комнаты (не требуют авторизации)
@@ -87,20 +90,31 @@ export default function LivePage() {
   }, [token]);
 
   useEffect(() => {
-    if (!selectedRoomId) return;
-    checkStatus(selectedRoomId);
+    const ws = wsRef.current;
+    if (ws && connectedRoomIdRef.current !== Number(selectedRoomId)) {
+      connectionGenerationRef.current += 1;
+      intentionalCloseRef.current = true;
+      ws.close('room-selection-changed');
+      wsRef.current = null;
+      connectedRoomIdRef.current = null;
+    }
+
+    setConnected(false);
+    setRoomStatus('Не подключены');
+    setIsRoomPlaying(false);
+    setStatusText('Статус: не активно');
+    setQueue([]);
+    setNowPlaying(null);
+    setNowPlayingId(null);
+    setStartedAtMs(0);
+    setDurationSec(0);
+    setChatMessages([]);
+    lastRoomStateRef.current = null;
+    if (!selectedRoomId) {
+      return;
+    }
     loadQueue(selectedRoomId);
   }, [selectedRoomId]);
-
-  useEffect(() => {
-    fetch('/api/voice/status')
-      .then(async (res) => {
-        if (!res.ok) return;
-        const data = await res.json().catch(() => null);
-        if (data) setTtsStatus(data);
-      })
-      .catch(() => {});
-  }, []);
 
   useEffect(() => {
     if (!startedAtMs) {
@@ -120,7 +134,9 @@ export default function LivePage() {
   useEffect(() => () => {
     const ws = wsRef.current;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      try { ws.close(1000, 'live-page-unmount'); } catch {}
+      connectionGenerationRef.current += 1;
+      intentionalCloseRef.current = true;
+      try { ws.close('live-page-unmount'); } catch {}
     }
   }, []);
 
@@ -129,20 +145,6 @@ export default function LivePage() {
     if (token) headers.Authorization = `Bearer ${token}`;
     if (withJson) headers['Content-Type'] = 'application/json';
     return headers;
-  }
-
-  async function checkStatus(roomId) {
-    if (!roomId) return;
-    try {
-      const res = await fetch(`/stream/room/${roomId}/status`);
-      if (!res.ok) return;
-      const data = await res.json();
-      const isLive = !!(data.live || data.active || data.is_active);
-      setBroadcastLive(isLive);
-      setStatusText(isLive ? 'Статус: активно' : 'Статус: не активно');
-    } catch {
-      // noop
-    }
   }
 
   async function loadQueue(roomId) {
@@ -158,15 +160,16 @@ export default function LivePage() {
   }
 
   function getTrackQueueStatus(track) {
-    const trackStatus = String(track?.download_status || track?.status || '').toLowerCase();
-    const streamUrl = String(track?.stream_url || '').trim();
-    const isDownloading = trackStatus
-      ? ['pending', 'generating', 'downloading', 'queued'].includes(trackStatus)
-      : (!streamUrl || streamUrl === 'pending://local-upload');
+    const queueState = String(track?.queue_state || '').toLowerCase();
+    const assetStatus = String(track?.asset_status || '').toLowerCase();
+    const state = queueState || assetStatus;
+    const isDownloading = ['waiting_download', 'processing', 'pending', 'generating', 'downloading', 'queued'].includes(state);
+    const isFailed = ['failed', 'error'].includes(state);
+    const isReady = ['ready', 'playing', 'played', 'skipped'].includes(state);
 
     return {
-      key: isDownloading ? 'downloading' : 'ready',
-      label: isDownloading ? 'Скачивается' : 'Готово',
+      key: isFailed ? 'failed' : (isDownloading || !isReady ? 'downloading' : 'ready'),
+      label: isFailed ? 'Ошибка загрузки' : (isDownloading ? 'Скачивается' : (isReady ? 'Готово' : 'Проверяем доступность')),
     };
   }
 
@@ -183,6 +186,10 @@ export default function LivePage() {
     });
   }
 
+  function getTrackIdentity(track) {
+    return `${track?.source || 'soundcloud'}:${track?.source_track_id || track?.id || ''}`;
+  }
+
   function isTrackReadyForQueue(track) {
     const status = String(track?.download_status || track?.status || '').toLowerCase();
     const stream = String(track?.stream_url || track?.url || '').trim();
@@ -194,8 +201,8 @@ export default function LivePage() {
   async function addTrackToEnd(track) {
     if (!selectedRoomId) return;
 
-    const trackId = Number(track?.id);
-    const existingIdx = queue.findIndex((item) => Number(item.id) === trackId);
+    const trackKey = getTrackIdentity(track);
+    const existingIdx = queue.findIndex((item) => getTrackIdentity(item) === trackKey);
 
     if (existingIdx >= 0) {
       const nextQueue = [
@@ -203,15 +210,20 @@ export default function LivePage() {
         ...queue.slice(existingIdx + 1),
         queue[existingIdx],
       ];
-      setQueue(nextQueue);
-      wsSend({
+      const sent = wsSend({
         type: 'reorder_queue',
         order: nextQueue.map((item) => item.id),
       });
+      if (sent) {
+        setQueue(nextQueue);
+        showToast('Трек уже в очереди — перемещаю его в конец', 'info');
+      }
       return;
     }
 
     const payload = buildRoomTrackPayload(track);
+    setAddingTrackId(trackKey);
+    showToast('Добавляю трек в очередь…', 'info');
     try {
       const res = await fetch(`/rooms/${selectedRoomId}/tracks`, {
         method: 'POST',
@@ -221,16 +233,22 @@ export default function LivePage() {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        showToast(err.detail || 'Ошибка добавления трека', 'error');
+        if (res.status === 409) notifyTrackAction('queueDuplicate');
+        else if (res.status === 404) notifyTrackAction('roomNotFound');
+        else if (res.status === 403) notifyTrackAction('roomForbidden');
+        else showToast(err.detail || 'Ошибка добавления трека', res.status === 422 ? 'warning' : 'error');
         return;
       }
 
+      notifyTrackAction('queueAdded');
       await loadQueue(selectedRoomId);
       if (searchQuery.trim()) {
-        setSearchResults((prev) => prev.filter((item) => Number(item.id) !== trackId));
+        setSearchResults((prev) => prev.filter((item) => getTrackIdentity(item) !== trackKey));
       }
     } catch {
-      showToast('Ошибка сети', 'error');
+      notifyTrackAction('playbackOffline');
+    } finally {
+      setAddingTrackId(null);
     }
   }
 
@@ -248,12 +266,16 @@ export default function LivePage() {
         headers: authHeaders(true),
         body: JSON.stringify({ name: name.trim(), description: '' }),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        const error = await res.json().catch(() => ({}));
+        showToast(error.detail || 'Не удалось создать комнату', 'error');
+        return;
+      }
       const room = await res.json();
       setRooms((prev) => [...prev, room]);
       setSelectedRoomId(String(room.id));
     } catch {
-      // noop
+      notifyTrackAction('playbackOffline');
     }
   }
 
@@ -266,15 +288,15 @@ export default function LivePage() {
       setNowPlayingId(state.current_track.id || null);
       setDurationSec(Number(state.current_track.duration) || 0);
       setStartedAtMs(Date.now() - (Number(state.position) || 0) * 1000);
-    }
-
-    if (!state.current_track && !state.is_playing) {
+    } else {
+      setNowPlaying(null);
+      setNowPlayingId(null);
       setStartedAtMs(0);
       setDurationSec(0);
     }
 
     if (typeof state.is_playing === 'boolean') {
-      setBroadcastLive(state.is_playing);
+      setIsRoomPlaying(state.is_playing);
       setStatusText(state.is_playing ? 'Статус: активно' : 'Статус: не активно');
     }
   }
@@ -282,7 +304,7 @@ export default function LivePage() {
   function connectRoom() {
     const roomId = Number(selectedRoomId);
     if (!roomId) {
-      alert('Выберите комнату');
+      showToast('Сначала выберите комнату', 'warning');
       return;
     }
     if (!token) {
@@ -290,254 +312,329 @@ export default function LivePage() {
       return;
     }
 
+    const generation = ++connectionGenerationRef.current;
+    connectionEstablishedRef.current = false;
     const prev = wsRef.current;
     if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+      intentionalCloseRef.current = true;
       try { prev.close(1000, 'reconnect'); } catch {}
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws/rooms/${roomId}?token=${token}`);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
+    const ws = createRoomWebSocket({
+      roomId,
+      token,
+      onOpen: () => {
+      if (generation !== connectionGenerationRef.current) return;
+      if (connectionEstablishedRef.current) notifyTrackAction('roomReconnected');
+      connectionEstablishedRef.current = true;
+      intentionalCloseRef.current = false;
+      connectedRoomIdRef.current = roomId;
       setConnected(true);
       setRoomStatus(`Подключены: комната ${roomId}`);
       loadQueue(roomId);
-      try { ws.send(JSON.stringify({ type: 'insert_list' })); } catch {}
-    };
+      },
 
-    ws.onclose = () => {
+      onClose: () => {
+      if (generation !== connectionGenerationRef.current) return;
+      connectedRoomIdRef.current = null;
       setConnected(false);
       setRoomStatus('Отключены');
-      setInserts([]);
-    };
-
-    ws.onmessage = (event) => {
-      let msg = null;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
+      if (connectionEstablishedRef.current && !intentionalCloseRef.current) {
+        notifyTrackAction('roomDisconnected');
       }
+      intentionalCloseRef.current = false;
+      },
+
+      onMessage: (payload, msg) => {
 
       if (msg.type === 'room_state') {
-        lastRoomStateRef.current = msg.data || msg;
-        onRoomState(msg);
+        lastRoomStateRef.current = payload;
+        onRoomState(payload);
+      }
+
+      if (msg.type === 'error') {
+        if (payload.command === 'reorder_queue') {
+          pendingMoveToFirstRef.current = false;
+          loadQueue(selectedRoomId);
+        }
+        const reason = String(payload.message || payload.reason || '').toLowerCase();
+        if (reason.includes('track') && reason.includes('not found')) notifyTrackAction('playbackNotFound');
+        else if (reason.includes('not_ready') || reason.includes('not ready')) notifyTrackAction('playbackLoading');
+        else if (reason.includes('unavailable')) notifyTrackAction('playbackUnavailable');
+        else if (reason.includes('not found')) notifyTrackAction('roomNotFound');
+        else if (reason.includes('full')) notifyTrackAction('roomFull');
+        else if (reason.includes('already')) notifyTrackAction('roomAlreadyJoined');
+        else if (reason.includes('permission') || reason.includes('authoriz') || reason.includes('owner') || reason.includes('admin')) notifyTrackAction('roomForbidden');
+        else showToast(payload.message || payload.reason || 'Команда не выполнена', 'error');
       }
 
       if (msg.type === 'chat') {
-        setChatMessages((prev) => [...prev, { user: msg.user || '?', content: msg.content || '' }]);
+        setChatMessages((prev) => [...prev, { user: payload.user || '?', content: payload.content || '' }]);
       }
 
-      if (msg.type === 'chat_history' && Array.isArray(msg.messages)) {
-        setChatMessages(msg.messages.map((m) => ({ user: m.username || m.user || '?', content: m.message || m.content || '' })));
+      if (msg.type === 'chat_history' && Array.isArray(payload.messages || payload)) {
+        const messages = payload.messages || payload;
+        setChatMessages(messages.map((m) => ({ user: m.username || m.user || '?', content: m.message || m.content || '' })));
       }
 
       if (msg.type === 'track_changed') {
-        if (msg.track) {
+        if (
+          payload.changed_by_user_id != null
+          && currentUser?.id != null
+          && Number(payload.changed_by_user_id) !== Number(currentUser.id)
+        ) {
+          notifyTrackAction('roomTrackChanged');
+        }
+        if (payload.track || payload.current_track) {
           // started_at — UNIX timestamp от сервера, используем для точной синхронизации
-          const startedAt = Number(msg.track.started_at);
-          setNowPlaying(msg.track);
-          setNowPlayingId(msg.track.id || null);
+          const track = payload.track || payload.current_track;
+          const startedAt = Number(track.started_at);
+          setNowPlaying(track);
+          setNowPlayingId(track.id || null);
           setStartedAtMs(
             Number.isFinite(startedAt) && startedAt > 0
               ? startedAt * 1000  // сервер шлёт секунды → JS ожидает миллисекунды
               : Date.now()
           );
-          setDurationSec(Number(msg.track.duration) || 0);
-          setBroadcastLive(true);
-          setStatusText('Статус: активно');
+          setDurationSec(Number(track.duration) || 0);
+          if (typeof payload.is_playing === 'boolean') {
+            setIsRoomPlaying(payload.is_playing);
+            setStatusText(payload.is_playing ? 'Статус: активно' : 'Статус: не активно');
+          }
           // Не удаляем текущий трек — очередь показывает все треки, nowPlayingId выделяет играющий
         } else {
           setNowPlaying(null);
           setNowPlayingId(null);
           setStartedAtMs(0);
           setDurationSec(0);
-          setBroadcastLive(false);
+          setIsRoomPlaying(false);
           setStatusText('Статус: не активно');
         }
       }
 
-      if (msg.type === 'track_change' && msg.data?.current_track) {
-        const startedAt = Number(msg.data.current_track.started_at);
-        setNowPlaying(msg.data.current_track);
-        setNowPlayingId(msg.data.current_track.id || null);
+      if (msg.type === 'track_change' && payload?.current_track) {
+        const startedAt = Number(payload.current_track.started_at);
+        setNowPlaying(payload.current_track);
+        setNowPlayingId(payload.current_track.id || null);
         setStartedAtMs(
           Number.isFinite(startedAt) && startedAt > 0
             ? startedAt * 1000
             : Date.now()
         );
-        setDurationSec(Number(msg.data.current_track.duration) || 0);
+        setDurationSec(Number(payload.current_track.duration) || 0);
+        if (typeof payload.is_playing === 'boolean') {
+          setIsRoomPlaying(payload.is_playing);
+          setStatusText(payload.is_playing ? 'Статус: активно' : 'Статус: не активно');
+        }
         // Не удаляем текущий трек — очередь показывает все треки, nowPlayingId выделяет играющий
       }
 
       if (msg.type === 'queue_updated') {
-        // WS-сервер не присылает тело очереди — берём из последнего room_state,
-        // или запрашиваем через HTTP
-        const lastState = lastRoomStateRef.current;
-        if (lastState && Array.isArray(lastState.queue) && lastState.queue.length) {
+        if (Array.isArray(payload.queue)) {
+          setQueue(payload.queue.map(normalizeTrackMeta));
+        } else if (lastRoomStateRef.current && Array.isArray(lastRoomStateRef.current.queue)) {
+          const lastState = lastRoomStateRef.current;
           setQueue(lastState.queue.map(normalizeTrackMeta));
         } else {
-          // Фоллбэк: HTTP запрос очереди
           loadQueue(selectedRoomId);
         }
-      }
-
-      if (msg.type === 'queue_reordered' && Array.isArray(msg.queue)) {
-        // Обновляем локальную копию очереди из WS payload
-        setQueue(msg.queue.map(normalizeTrackMeta));
-      }
-
-      if (msg.type === 'thumbnail_updated' && msg.track_id && msg.thumbnail) {
-        setQueue((prev) => prev.map((t) => (t.id === msg.track_id ? { ...t, thumbnail: msg.thumbnail } : t)));
-        if (msg.track_id === nowPlayingId && nowPlaying) {
-          setNowPlaying({ ...nowPlaying, thumbnail: msg.thumbnail });
+        if (Object.prototype.hasOwnProperty.call(payload, 'current_track')) {
+          const track = payload.current_track;
+          setNowPlaying(track || null);
+          setNowPlayingId(track?.id || null);
+          setStartedAtMs(track ? Date.now() - (Number(payload.position) || 0) * 1000 : 0);
+          setDurationSec(Number(track?.duration) || 0);
+          const playing = payload.playback_session?.playback_state === 'playing';
+          setIsRoomPlaying(playing);
+          setStatusText(playing ? 'Статус: активно' : 'Статус: не активно');
+        }
+        if (
+          payload.updated_by_user_id != null
+          && currentUser?.id != null
+          && Number(payload.updated_by_user_id) !== Number(currentUser.id)
+        ) {
+          notifyTrackAction('queueUpdatedByOther');
         }
       }
 
-      // ── Voice insert (TTS) события ─────────────────────────────────
-      if (msg.type === 'insert_list' && Array.isArray(msg.inserts)) {
-        setInserts(msg.inserts.map((i) => ({
-          id: i.id,
-          text: i.text,
-          status: i.status,
-          scheduled_at: i.scheduled_at,
-          audio_url: i.audio_url || null,
-          duration_sec: i.duration_sec || null,
-          play_after_track_id: i.play_after_track_id || null,
-        })));
-      }
-
-      if (msg.type === 'insert_created' && msg.insert) {
-        setInserts((prev) => {
-          if (prev.some((p) => p.id === msg.insert.id)) return prev;
-          return [...prev, {
-            id: msg.insert.id,
-            text: msg.insert.text,
-            status: msg.insert.status || 'pending',
-            scheduled_at: msg.insert.scheduled_at,
-            play_after_track_id: msg.insert.play_after_track_id || insertAfterTrackId || null,
-          }];
-        });
-      }
-
-      if (msg.type === 'insert_ready' && msg.insert) {
-        setInserts((prev) => prev.map((i) => i.id === msg.insert.id
-          ? { ...i, status: 'ready', audio_url: msg.insert.audio_url || i.audio_url, duration_sec: msg.insert.duration_sec || i.duration_sec }
-          : i));
-      }
-
-      if (msg.type === 'insert_failed' && msg.insert) {
-        setInserts((prev) => prev.map((i) => i.id === msg.insert.id
-          ? { ...i, status: 'failed', error: msg.insert.error || 'TTS failed' }
-          : i));
-      }
-
-      if (msg.type === 'insert_timeout' && msg.insert) {
-        setInserts((prev) => prev.map((i) => i.id === msg.insert.id
-          ? { ...i, status: 'timeout' }
-          : i));
-      }
-
-      if (msg.type === 'insert_cancelled') {
-        const id = msg.insert_id || msg.id;
-        if (id) {
-          setInserts((prev) => prev.map((i) => i.id === id ? { ...i, status: 'cancelled' } : i));
-        }
-      }
-
-      if (msg.type === 'insert_cleared') {
-        setInserts((prev) => prev.map((i) => (
-          ['pending', 'generating', 'ready'].includes(i.status) ? { ...i, status: 'cancelled' } : i
+      if (msg.type === 'queue_item_updated') {
+        const item = payload?.track_id;
+        const state = String(payload?.queue_state || '').toLowerCase();
+        setQueue((prev) => prev.map((track) => (
+          Number(track.id) === Number(item)
+            ? { ...track, queue_state: payload.queue_state }
+            : track
         )));
+        if (state === 'ready') showToast('Трек успешно загружен и готов к воспроизведению', 'success');
+        if (state === 'failed') showToast(payload.error || 'Ошибка загрузки трека', 'error');
       }
 
-      if (msg.type === 'voice_insert_status') {
-        const id = msg.insert_id;
-        const status = msg.status;
-        if (id && status) {
-          setInserts((prev) => prev.map((i) => i.id === id ? { ...i, status } : i));
+      if (msg.type === 'queue_reordered' && Array.isArray(payload.queue)) {
+        // Обновляем локальную копию очереди из WS payload
+        setQueue(payload.queue.map(normalizeTrackMeta));
+        if (
+          payload.updated_by_user_id != null
+          && currentUser?.id != null
+          && Number(payload.updated_by_user_id) !== Number(currentUser.id)
+        ) {
+          notifyTrackAction('queueUpdatedByOther');
         }
       }
 
-      if (msg.type === 'error' && msg.msg) {
-        setInserts((prev) => prev);
-        // Не критично — просто оповещаем в чате как системку
-        // alert(`TTS error: ${msg.msg}`);
+      if (msg.type === 'command_result' && payload.command === 'reorder_queue') {
+        if (payload.ok) {
+          if (pendingMoveToFirstRef.current) notifyTrackAction('queueMovedFirst');
+        } else {
+          loadQueue(selectedRoomId);
+          showToast(payload.reason || 'Не удалось изменить порядок очереди', 'error');
+        }
+        pendingMoveToFirstRef.current = false;
       }
-    };
+
+      if (msg.type === 'command_result' && payload.command === 'playback_control' && payload.ok) {
+        if (payload.action === 'pause') notifyTrackAction('playbackPaused');
+        if (payload.action === 'play') notifyTrackAction('playbackStarted');
+      }
+
+      if (msg.type === 'playback_stopped') {
+        setNowPlaying(null);
+        setNowPlayingId(null);
+        setStartedAtMs(0);
+        setDurationSec(0);
+        setIsRoomPlaying(false);
+        setStatusText('Статус: не активно');
+      }
+
+      if (msg.type === 'room_closed') {
+        notifyTrackAction('roomClosed');
+        intentionalCloseRef.current = true;
+        connectionGenerationRef.current += 1;
+        wsRef.current?.close('room-closed');
+        setConnected(false);
+        setRoomStatus('Комната закрыта');
+        setSelectedRoomId('');
+      }
+
+      if (msg.type === 'thumbnail_updated' && payload.track_id && payload.thumbnail) {
+        setQueue((prev) => prev.map((t) => (t.id === payload.track_id ? { ...t, thumbnail: payload.thumbnail } : t)));
+        if (payload.track_id === nowPlayingId && nowPlaying) {
+          setNowPlaying({ ...nowPlaying, thumbnail: payload.thumbnail });
+        }
+      }
+
+      },
+    });
+    wsRef.current = ws;
   }
 
   function wsSend(payload) {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      alert('Подключитесь к комнате');
+    if (
+      !ws
+      || ws.readyState !== WebSocket.OPEN
+      || connectedRoomIdRef.current !== Number(selectedRoomId)
+    ) {
+      notifyTrackAction('roomDisconnected');
       return false;
     }
-    ws.send(JSON.stringify(payload));
-    return true;
+    return ws.send(payload);
   }
 
   function selectTrack(trackId) {
+    const track = queue.find((item) => Number(item.id) === Number(trackId));
+    if (!track) {
+      notifyTrackAction('playbackNotFound');
+      return;
+    }
+    if (Number(trackId) === Number(nowPlayingId) && isRoomPlaying) {
+      notifyTrackAction('playbackAlreadyPlaying');
+      return;
+    }
+    const state = String(track.queue_state || track.status || '').toLowerCase();
+    if (['pending', 'generating', 'downloading', 'queued', 'waiting_download', 'processing'].includes(state)) {
+      notifyTrackAction('playbackLoading');
+      return;
+    }
+    if (['failed', 'error', 'unavailable'].includes(state)) {
+      notifyTrackAction('playbackUnavailable');
+      return;
+    }
+    if (!['ready', 'playing', 'played', 'skipped'].includes(state)) {
+      notifyTrackAction('playbackLoading');
+      return;
+    }
     const ok = wsSend({ type: 'playback_control', action: 'play', track_id: trackId });
     if (!ok) return;
-    setNowPlayingId(trackId);
-    const localTrack = queue.find((t) => t.id === trackId);
-    if (localTrack) {
-      setNowPlaying(localTrack);
-      setStartedAtMs(Date.now());
-      setDurationSec(Number(localTrack.duration) || 0);
-    }
-    setBroadcastLive(true);
-    setStatusText('Статус: активно');
   }
 
   async function deleteTrack(trackId) {
     if (!selectedRoomId || !token) return;
     try {
-      await fetch(`/rooms/${selectedRoomId}/tracks/${trackId}`, {
+      const response = await fetch(`/rooms/${selectedRoomId}/tracks/${trackId}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (!response.ok) {
+        if (response.status === 404) notifyTrackAction('roomNotFound');
+        else if (response.status === 403) notifyTrackAction('roomForbidden');
+        else showToast('Не удалось удалить трек из очереди', 'error');
+        return;
+      }
       setQueue((prev) => prev.filter((t) => t.id !== trackId));
+      notifyTrackAction('queueRemoved');
     } catch {
-      // noop
+      notifyTrackAction('playbackOffline');
     }
   }
 
   async function clearQueue() {
     if (!selectedRoomId || !token) return;
+    if (!queue.length) {
+      notifyTrackAction('queueEmpty');
+      return;
+    }
     if (!window.confirm('Удалить все треки из очереди?')) return;
     try {
-      await fetch(`/rooms/${selectedRoomId}/tracks`, {
+      const response = await fetch(`/rooms/${selectedRoomId}/tracks`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (!response.ok) {
+        if (response.status === 404) notifyTrackAction('roomNotFound');
+        else if (response.status === 403) notifyTrackAction('roomForbidden');
+        else showToast('Не удалось очистить очередь', 'error');
+        return;
+      }
       setQueue([]);
       setNowPlaying(null);
       setNowPlayingId(null);
-      setBroadcastLive(false);
+      setIsRoomPlaying(false);
       setStartedAtMs(0);
       setDurationSec(0);
       setStatusText('Статус: не активно');
+      notifyTrackAction('queueCleared');
     } catch {
-      // noop
+      notifyTrackAction('playbackOffline');
     }
   }
 
   function skipNext() {
     if (!queue.length) {
-      alert('Нет треков в очереди');
+      notifyTrackAction('queueEmpty');
       return;
     }
     const currentIdx = queue.findIndex((t) => t.id === nowPlayingId);
     const next = queue[currentIdx + 1] || queue[0];
+    if (next?.id === nowPlayingId) {
+      notifyTrackAction('queueNextAlready');
+      return;
+    }
     if (next) selectTrack(next.id);
   }
 
   async function doPlay() {
     if (!selectedRoomId) {
-      alert('Подключитесь к комнате');
+      notifyTrackAction('roomDisconnected');
       return;
     }
 
@@ -547,75 +644,36 @@ export default function LivePage() {
     }
 
     if (!nowPlayingId) {
-      alert('Добавьте треки в очередь');
+      notifyTrackAction('queueEmpty');
       return;
     }
 
     wsSend({ type: 'playback_control', action: 'play', track_id: nowPlayingId });
-    setBroadcastLive(true);
-    setStatusText('Статус: активно');
   }
 
   function doPause() {
     wsSend({ type: 'playback_control', action: 'pause' });
-    setBroadcastLive(false);
-    setStatusText('Статус: не активно');
-  }
-
-  async function doStartStream() {
-    if (!token) {
-      window.location.replace('/login');
-      return;
-    }
-    if (!selectedRoomId) return;
-
-    try {
-      const res = await fetch(`/stream/room/${selectedRoomId}/start`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-
-      if (res.ok) {
-        checkStatus(selectedRoomId);
-      } else if (res.status === 404 || res.status === 405) {
-        setStatusText('Статус: управление запуском из комнаты');
-      }
-    } catch {
-      // noop
-    }
-  }
-
-  async function doStopStream() {
-    if (!token || !selectedRoomId) return;
-    try {
-      const res = await fetch(`/stream/room/${selectedRoomId}/stop`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
-
-      if (res.ok) {
-        checkStatus(selectedRoomId);
-      } else if (res.status === 404 || res.status === 405) {
-        setStatusText('Статус: остановка из комнаты');
-      }
-    } catch {
-      // noop
-    }
   }
 
   async function doSearch() {
     const q = searchQuery.trim();
     if (!q) return;
+    if (!selectedRoomId) {
+      showToast('Сначала выберите комнату', 'error');
+      return;
+    }
 
     setSearchLoading(true);
     try {
-      const res = await fetch(`/stream/search/soundcloud?query=${encodeURIComponent(q)}&limit=20`, {
+      const res = await fetch(`/rooms/${selectedRoomId}/track-search?q=${encodeURIComponent(q)}&limit=6`, {
         headers: authHeaders(),
       });
       const data = await res.json().catch(() => ({}));
-      setSearchResults(data.tracks || []);
-    } catch {
+      if (!res.ok) throw new Error(data.detail || 'Поиск недоступен');
+      setSearchResults(Array.isArray(data.tracks) ? data.tracks : []);
+    } catch (error) {
       setSearchResults([]);
+      showToast(error.message || 'Не удалось проверить результаты', 'error');
     } finally {
       setSearchLoading(false);
     }
@@ -632,90 +690,8 @@ export default function LivePage() {
     if (ok) setChatText('');
   }
 
-  // ── Voice insert (TTS) helpers ────────────────────────────────────────
-  function sendInsert() {
-    const text = insertText.trim();
-    if (!text) {
-      alert('Введите текст вставки');
-      return;
-    }
-    if (text.length < 2) {
-      alert('Минимум 2 символа');
-      return;
-    }
-    if (text.length > 500) {
-      alert('Максимум 500 символов');
-      return;
-    }
-    if (!connected) {
-      alert('Подключитесь к комнате');
-      return;
-    }
-    setInsertSending(true);
-    const ok = wsSend({
-      type: 'insert_create',
-      text,
-      voice_id: insertVoice || 'en_US-libritts-high',
-      play_after_track_id: insertAfterTrackId ? Number(insertAfterTrackId) : null,
-    });
-    if (ok) {
-      setInsertText('');
-    }
-    setTimeout(() => setInsertSending(false), 400);
-  }
-
-  function cancelInsert(insertId) {
-    if (!insertId) return;
-    wsSend({ type: 'insert_cancel', insert_id: insertId });
-  }
-
-  function clearAllInserts() {
-    if (!connected) return;
-    if (!window.confirm('Очистить все активные TTS-вставки?')) return;
-    wsSend({ type: 'insert_clear' });
-  }
-
-  function previewInsertAudio(audioUrl) {
-    if (!audioUrl) return;
-    try {
-      const audio = new Audio(audioUrl);
-      audio.play().catch(() => {});
-    } catch {
-      // noop
-    }
-  }
-
-  function insertStatusLabel(status) {
-    switch (status) {
-      case 'pending': return 'В очереди';
-      case 'generating': return 'Генерация…';
-      case 'ready': return 'Готова';
-      case 'playing': return 'Играет';
-      case 'played': return 'Отыграна';
-      case 'failed': return 'Ошибка';
-      case 'timeout': return 'Таймаут';
-      case 'cancelled': return 'Отменена';
-      default: return status || '—';
-    }
-  }
-
   function queueFlowItems() {
-    const activeInserts = inserts.filter((i) => !['cancelled', 'failed', 'timeout'].includes(i.status));
-    const attached = new Set();
-    const flow = [];
-    queue.forEach((track) => {
-      flow.push({ kind: 'track', ...track });
-      activeInserts
-        .filter((ins) => Number(ins.play_after_track_id) === Number(track.id))
-        .forEach((ins) => {
-          attached.add(ins.id);
-          flow.push({ kind: 'insert', ...ins });
-        });
-    });
-    activeInserts
-      .filter((ins) => !ins.play_after_track_id || !attached.has(ins.id))
-      .forEach((ins) => flow.push({ kind: 'insert', ...ins }));
-    return flow;
+    return queue.map((track) => ({ kind: 'track', ...track }));
   }
 
   function onDragStart(trackId) {
@@ -733,17 +709,13 @@ export default function LivePage() {
     const next = [...queue];
     const [moved] = next.splice(srcIdx, 1);
     next.splice(dstIdx, 0, moved);
-    setQueue(next);
 
-    // Reorder через WebSocket вместо HTTP PUT (который может не поддерживаться)
-    try {
-      wsSend({
-        type: 'reorder_queue',
-        order: next.map((t) => t.id),
-      });
-    } catch {
-      // noop
-    }
+    pendingMoveToFirstRef.current = dstIdx === 0;
+    const sent = wsSend({
+      type: 'reorder_queue',
+      order: next.map((t) => t.id),
+    });
+    if (!sent) pendingMoveToFirstRef.current = false;
   }
 
   function doLogout() {
@@ -767,6 +739,9 @@ export default function LivePage() {
 
   const searchPanelItems = searchQuery.trim() ? searchResults : queue;
   const isSearchPanelEmpty = searchQuery.trim() ? !searchResults.length : !queue.length;
+  const connectedToSelectedRoom = (
+    connected && connectedRoomIdRef.current === Number(selectedRoomId)
+  );
   return (
     <div className="live-page live-admin-page">
       <div className="live-admin-shell glass glass-primary">
@@ -787,7 +762,7 @@ export default function LivePage() {
                 {rooms.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
               </select>
               <div className="live-admin-row">
-                <button className="btn" onClick={connectRoom}>Подключиться</button>
+                <button className="btn" onClick={connectRoom} disabled={connectedToSelectedRoom}>Подключиться</button>
                 <button className="btn btn-accent" onClick={createRoom}>+ Создать</button>
               </div>
               <div className="live-admin-hint">{roomStatus}</div>
@@ -826,35 +801,14 @@ export default function LivePage() {
             </section>
 
             <section className="live-admin-section">
-              <h3>Управление комнатой</h3>
-              <div className="live-admin-row" style={{ marginBottom: 10 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                  <span style={{ fontSize: '0.85rem' }}>Комната активна</span>
-                  <input
-                    type="checkbox"
-                    checked={broadcastLive}
-                    onChange={async (e) => {
-                      if (e.target.checked) {
-                        await doStartStream();
-                      } else {
-                        await doStopStream();
-                      }
-                    }}
-                    style={{ width: 18, height: 18, accentColor: 'var(--accent)' }}
-                  />
-                </label>
-              </div>
-            </section>
-
-            <section className="live-admin-section">
               <h3>Воспроизведение</h3>
               <div className="live-admin-hint">{statusText}</div>
               <div className="live-admin-row">
-                <button className="btn" onClick={doPlay}>Play</button>
-                <button className="btn" onClick={doPause}>Pause</button>
+                <button className="btn" onClick={doPlay} disabled={!connectedToSelectedRoom}>Play</button>
+                <button className="btn" onClick={doPause} disabled={!connectedToSelectedRoom}>Pause</button>
               </div>
               <div className="live-admin-row">
-                <button className="btn" onClick={skipNext}>Следующий</button>
+                <button className="btn" onClick={skipNext} disabled={!connectedToSelectedRoom}>Следующий</button>
               </div>
             </section>
 
@@ -865,41 +819,22 @@ export default function LivePage() {
               </div>
               <div className="live-admin-queue-list">
                 {!queue.length && <div className="empty-state"><p>Очередь пуста</p></div>}
-                {queueFlowItems().map((t) => t.kind === 'insert' ? (
-                  <div className={`live-admin-queue-item voice-insert status-${t.status}`} key={`insert-${t.id}`}>
-                    <span className="drag"><i className="fa-solid fa-microphone-lines" /></span>
-                    <div className="ph"><i className="fa-solid fa-wave-square" /></div>
-                    <div className="meta">
-                      <div className="title">{t.text}</div>
-                      <div className="artist">TTS · {insertStatusLabel(t.status)}{t.duration_sec ? ` · ${Math.round(t.duration_sec)}s` : ''}</div>
-                    </div>
-                    {t.audio_url && (
-                      <button className="btn btn-icon" title="Прослушать" onClick={() => previewInsertAudio(t.audio_url)}>
-                        <i className="fa-solid fa-play" />
-                      </button>
-                    )}
-                    {['pending', 'generating', 'ready'].includes(t.status) && (
-                      <button className="btn btn-icon" title="Отменить" onClick={() => cancelInsert(t.id)}>
-                        <i className="fa-solid fa-xmark" />
-                      </button>
-                    )}
-                  </div>
-                ) : (
+                {queueFlowItems().map((t) => (
                   <div
                     key={t.id}
                     className={`live-admin-queue-item ${t.id === nowPlayingId ? 'playing' : ''}`}
-                    draggable
+                    draggable={connectedToSelectedRoom}
                     onDragStart={() => onDragStart(t.id)}
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={() => onDrop(t.id)}
                   >
                     <span className="drag">☰</span>
-                    {t.thumbnail ? <img src={t.thumbnail} alt="" /> : <div className="ph">🎵</div>}
+                    {t.thumbnail ? <img className="cover" src={getImageUrl(t.thumbnail)} alt="" /> : <div className="cover ph">🎵</div>}
                     <div className="meta">
                       <div className="title">{t.title}</div>
                       <div className="artist">{t.artist || '-'}</div>
                     </div>
-                    <button className="btn btn-icon" onClick={() => selectTrack(t.id)}><i className="fa-solid fa-play" /></button>
+                    <button className="btn btn-icon" onClick={() => selectTrack(t.id)} disabled={!connectedToSelectedRoom}><i className="fa-solid fa-play" /></button>
                     <button className="btn btn-icon" onClick={() => deleteTrack(t.id)}><i className="fa-solid fa-xmark" /></button>
                   </div>
                 ))}
@@ -909,7 +844,7 @@ export default function LivePage() {
 
           <section className="live-admin-right">
             <div className="live-admin-now glass glass-secondary">
-              {nowPlaying?.thumbnail ? <img className="cover" src={nowPlaying.thumbnail} alt="" /> : <div className="cover ph">🎵</div>}
+              {nowPlaying?.thumbnail ? <img className="cover" src={getImageUrl(nowPlaying.thumbnail)} alt="" /> : <div className="cover ph">🎵</div>}
               <div className="np-meta">
                 <div className="np-title">{nowPlaying?.title || 'Ничего не играет'}</div>
                 <div className="np-artist">{nowPlaying?.artist || '-'}</div>
@@ -919,12 +854,19 @@ export default function LivePage() {
             </div>
 
             <div className="live-admin-search glass glass-secondary">
+              <div className="live-admin-search-heading">
+                <h3>Поиск треков для комнаты</h3>
+                <p>Показываются только SoundCloud-треки, для которых сервер подтвердил полный аудиопоток. Это техническая проверка доступности, не проверка лицензии.</p>
+              </div>
               <div className="live-admin-row">
                 <input
                   className="input"
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setSearchResults([]);
+                  }}
                   placeholder="Поиск на SoundCloud..."
                   onKeyDown={(e) => e.key === 'Enter' && doSearch()}
                 />
@@ -940,122 +882,33 @@ export default function LivePage() {
                 )}
                 {!searchLoading && searchPanelItems.map((t, idx) => {
                   const shown = normalizeTrackMeta(t);
-                  const status = getTrackQueueStatus(t);
+                  const isSearchResult = Boolean(searchQuery.trim());
+                  const status = isSearchResult ? null : getTrackQueueStatus(t);
                   return (
                     <div className="live-admin-result" key={`${shown.id || shown.title}-${idx}`}>
+                      {shown.thumbnail ? (
+                        <img className="live-admin-result-thumb" src={getImageUrl(shown.thumbnail)} alt="" />
+                      ) : (
+                        <div className="live-admin-result-thumb live-admin-result-placeholder"><i className="fa-solid fa-music" /></div>
+                      )}
                       <div className="meta">
                         <div className="title">{shown.title}</div>
                         <div className="artist">
                           {shown.artist || '-'}
-                          <span className={`live-admin-track-status live-admin-track-status-${status.key}`}>
-                            {status.label}
-                          </span>
+                          {!isSearchResult && status && (
+                            <span className={`live-admin-track-status live-admin-track-status-${status.key}`}>
+                              {status.label}
+                            </span>
+                          )}
                         </div>
                       </div>
-                      <button className="btn" onClick={() => addTrackToEnd(t)}>В конец очереди</button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="live-admin-tts glass glass-secondary">
-              <div className="live-admin-tts-head">
-                <h3>Голосовые вставки (TTS)</h3>
-                {ttsStatus && (
-                  <span className={`live-admin-tts-badge ${ttsStatus.rvc_enabled ? 'on' : 'off'}`}>
-                    {ttsStatus.rvc_enabled ? 'RVC: вкл' : 'RVC: выкл'}
-                    {ttsStatus.device ? ` · ${ttsStatus.device}` : ''}
-                  </span>
-                )}
-              </div>
-
-              <div className="live-admin-row">
-                <input
-                  className="input"
-                  type="text"
-                  value={insertText}
-                  onChange={(e) => setInsertText(e.target.value)}
-                  placeholder="Текст вставки (English, 2–500 символов)"
-                  maxLength={500}
-                  onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), sendInsert())}
-                  disabled={!connected || insertSending}
-                />
-                <select
-                  className="input"
-                  value={insertVoice}
-                  onChange={(e) => setInsertVoice(e.target.value)}
-                  disabled={!connected || insertSending}
-                  style={{ maxWidth: 180 }}
-                >
-                  <option value="en_US-libritts-high">en_US-libritts-high</option>
-                </select>
-                <select
-                  className="input"
-                  value={insertAfterTrackId}
-                  onChange={(e) => setInsertAfterTrackId(e.target.value)}
-                  disabled={!connected || insertSending}
-                  style={{ maxWidth: 220 }}
-                  title="Позиция в очереди"
-                >
-                  <option value="">В конец / без привязки</option>
-                  {queue.map((t) => (
-                    <option key={t.id} value={t.id}>После: {t.title}</option>
-                  ))}
-                </select>
-                <button
-                  className="btn btn-accent"
-                  onClick={sendInsert}
-                  disabled={!connected || insertSending || !insertText.trim()}
-                >
-                  Отправить
-                </button>
-              </div>
-
-              <div className="live-admin-tts-meta">
-                <span className="live-admin-hint">{insertText.length}/500</span>
-                <button
-                  className="btn"
-                  onClick={clearAllInserts}
-                  disabled={!connected || !inserts.some((i) => ['pending', 'generating', 'ready'].includes(i.status))}
-                >
-                  Очистить активные
-                </button>
-              </div>
-
-              <div className="live-admin-tts-list">
-                {!inserts.length && <div className="empty-state"><p>Пока нет вставок</p></div>}
-                {inserts.map((ins) => {
-                  const canCancel = ['pending', 'generating', 'ready'].includes(ins.status);
-                  const canPlay = ins.audio_url && ['ready', 'playing', 'played'].includes(ins.status);
-                  return (
-                    <div className={`live-admin-tts-item status-${ins.status}`} key={ins.id}>
-                      <div className="meta">
-                        <div className="title">{ins.text}</div>
-                        <div className="artist">
-                          {insertStatusLabel(ins.status)}
-                          {ins.duration_sec ? ` · ${Math.round(ins.duration_sec)}s` : ''}
-                          {ins.error ? ` · ${ins.error}` : ''}
-                        </div>
-                      </div>
-                      {canPlay && (
-                        <button
-                          className="btn btn-icon"
-                          title="Прослушать"
-                          onClick={() => previewInsertAudio(ins.audio_url)}
-                        >
-                          <i className="fa-solid fa-play" />
-                        </button>
-                      )}
-                      {canCancel && (
-                        <button
-                          className="btn btn-icon"
-                          title="Отменить"
-                          onClick={() => cancelInsert(ins.id)}
-                        >
-                          <i className="fa-solid fa-xmark" />
-                        </button>
-                      )}
+                      <button
+                        className="btn"
+                        disabled={addingTrackId === getTrackIdentity(t)}
+                        onClick={() => addTrackToEnd(t)}
+                      >
+                        {addingTrackId === getTrackIdentity(t) ? 'Добавляем…' : 'В конец очереди'}
+                      </button>
                     </div>
                   );
                 })}
