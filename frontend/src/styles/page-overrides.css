@@ -256,6 +256,14 @@
   gap: 12px;
 }
 
+.library-lyrics-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .library-lyrics-source {
   margin: 5px 0 0;
   color: var(--text-muted);

@@ -12,6 +12,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Dict, Optional, List
 from sqlalchemy.orm import Session
+from sqlalchemy import and_
 import yt_dlp
 import httpx
 from spotdl.download.downloader import Downloader
@@ -21,7 +22,16 @@ from spotdl.utils.spotify import SpotifyClient
 import hashlib
 import mimetypes
 
-from app.database.models import Track, UserTrack, Playlist, PlaylistTrack, SourceEnum, MediaAsset
+from app.database.models import (
+    Track,
+    TrackLyrics,
+    UserTrack,
+    UserTrackOverride,
+    Playlist,
+    PlaylistTrack,
+    SourceEnum,
+    MediaAsset,
+)
 from app.core.storage import get_storage
 from app.core.config import get_settings
 from app.services.metadata import split_artist_title
@@ -507,8 +517,16 @@ class TrackService:
     def get_user_library(self, user_id: int, skip: int = 0, limit: int = 100) -> List[Dict]:
         """Получить библиотеку пользователя"""
         results = (
-            self.db.query(Track, UserTrack)
+            self.db.query(Track, UserTrack, UserTrackOverride, TrackLyrics)
             .join(UserTrack, Track.id == UserTrack.track_id)
+            .outerjoin(
+                UserTrackOverride,
+                and_(
+                    UserTrackOverride.user_id == UserTrack.user_id,
+                    UserTrackOverride.track_id == UserTrack.track_id,
+                ),
+            )
+            .outerjoin(TrackLyrics, TrackLyrics.track_id == Track.id)
             .filter(UserTrack.user_id == user_id)
             .order_by(UserTrack.added_at.desc())
             .offset(skip)
@@ -520,15 +538,22 @@ class TrackService:
             {
                 "track": {
                     "id": track.id,
-                    "title": track.title,
-                    "artist": track.artist,
+                    "title": override.title if override and override.title is not None else track.title,
+                    "artist": override.artist if override and override.artist is not None else track.artist,
+                    "album": override.album if override and override.album is not None else track.album,
+                    "genre": override.genre if override and override.genre is not None else track.genre,
+                    "year": override.year if override and override.year is not None else track.year,
                     "duration": track.duration,
                     "stream_url": track.stream_url,
-                    "thumbnail_url": track.thumbnail_url,
+                    "thumbnail_url": override.cover_url if override and override.cover_url else track.thumbnail_url,
                     "source": track.source.value if hasattr(track.source, "value") else str(track.source),
                     "local_file_path": track.local_file_path,
                     "processing_status": track.processing_status,
                     "processing_progress": track.processing_progress,
+                    "has_lyrics": bool(
+                        (override and override.lrc_content)
+                        or (track_lyrics and track_lyrics.lrc_content)
+                    ),
                 },
                 "user_data": {
                     "added_at": user_track.added_at.isoformat(),
@@ -537,7 +562,7 @@ class TrackService:
                     "last_played_at": user_track.last_played_at.isoformat() if user_track.last_played_at else None,
                 }
             }
-            for track, user_track in results
+            for track, user_track, override, track_lyrics in results
         ]
     
     def increment_play_count(self, user_id: int, track_id: int):

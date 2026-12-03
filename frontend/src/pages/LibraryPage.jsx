@@ -1,11 +1,13 @@
 import { getImageUrl } from '../utils/image';
-import { useEffect, useMemo, useState } from 'react';
-import { clearToken, getToken } from '../utils/auth';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { authFetch, clearToken, getToken } from '../utils/auth';
 import { formatTime } from '../utils/format';
 import AudioManager from '../utils/AudioManager';
 import QueueStore from '../utils/QueueStore';
 import { setupKeyboardShortcuts } from '../utils/keyboardShortcuts';
 import { showToast } from '../utils/toast';
+import { notifyTrackAction } from '../utils/trackActions';
 
 // Импорт компонентов
 import PlayerControls from '../components/PlayerControls';
@@ -42,11 +44,13 @@ import useSearch from '../hooks/useSearch';
     status: t.status || 'ready',
     processing_status: t.processing_status || t.status || 'ready',
     processing_progress: t.processing_progress || null,
+    isFavorite: Boolean(t.is_favorite ?? item?.user_data?.is_favorite),
     playUrl: playable ? `/api/player/audio/${t.id}?token=${encodeURIComponent(token || '')}` : null,
   };
 }
 
 export default function LibraryPage() {
+  const navigate = useNavigate();
   const token = getToken();
   const [authState, setAuthState] = useState('checking');
 
@@ -65,14 +69,13 @@ export default function LibraryPage() {
   const {
     searchQuery,
     setSearchQuery,
-    searchSource,
-    setSearchSource,
     searchResults,
-    providerResults,
     searchErrors,
     searchLoading,
+    providerLoading,
     doSearch,
   } = useSearch();
+  const otherProvidersLoading = Object.values(providerLoading).some(Boolean);
 
   // Нормализуем треки библиотеки
   const libraryTracks = useMemo(
@@ -81,13 +84,18 @@ export default function LibraryPage() {
   );
 
   // Плеер
-  const [currentTrack, setCurrentTrack] = useState(QueueStore.getCurrentTrack());
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [currentTrack, setCurrentTrack] = useState(
+    AudioManager.currentTrack || QueueStore.getCurrentTrack(),
+  );
+  const [isPlaying, setIsPlaying] = useState(AudioManager.isPlaying);
+  const [currentTime, setCurrentTime] = useState(AudioManager.getCurrentTime());
+  const [duration, setDuration] = useState(AudioManager.getDuration());
   const [volume, setVolume] = useState(AudioManager.getVolume());
   const [shuffle, setShuffle] = useState(QueueStore.isShuffle());
   const [repeatMode, setRepeatMode] = useState(QueueStore.getRepeatMode());
+  const canManageCurrentLyrics = Boolean(
+    currentTrack && libraryTracks.some((track) => track.id === currentTrack.id)
+  );
 
   // Вкладки
   const [activeTab, setActiveTab] = useState('library');
@@ -97,6 +105,14 @@ export default function LibraryPage() {
   // Модалки
   const [showAddUrlModal, setShowAddUrlModal] = useState(false);
   const [addUrl, setAddUrl] = useState('');
+  const [playlists, setPlaylists] = useState([]);
+  const [playlistTrack, setPlaylistTrack] = useState(null);
+  const [playlistToAdd, setPlaylistToAdd] = useState('');
+  const [showCreatePlaylist, setShowCreatePlaylist] = useState(false);
+  const [playlistName, setPlaylistName] = useState('');
+  const [playlistBusy, setPlaylistBusy] = useState(false);
+  const [favoriteOverrides, setFavoriteOverrides] = useState({});
+  const playbackIntentRef = useRef(null);
   const [editTrack, setEditTrack] = useState(null);
   const [editForm, setEditForm] = useState({ title: '', artist: '', album: '', genre: '', year: '' });
   const [editSaving, setEditSaving] = useState(false);
@@ -134,6 +150,23 @@ export default function LibraryPage() {
     };
   }, [token, loadLibrary]);
 
+  useEffect(() => {
+    if (!token) return undefined;
+    let cancelled = false;
+    authFetch('/api/player/playlists')
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`Failed to load playlists (${response.status})`);
+        const data = await response.json();
+        if (!cancelled) setPlaylists(data.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) notifyTrackAction('playlistError');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
   // AudioManager события
   useEffect(() => {
     const onLoadedMetadata = ({ duration: dur }) => {
@@ -152,10 +185,21 @@ export default function LibraryPage() {
     };
     const onError = () => {
       setIsPlaying(false);
-      showToast('Не удалось воспроизвести трек', 'error');
+      playbackIntentRef.current = null;
+      notifyTrackAction(navigator.onLine ? 'playbackLoadError' : 'playbackOffline');
     };
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const onPlay = () => {
+      setIsPlaying(true);
+      const intent = playbackIntentRef.current;
+      if (intent === 'resume') notifyTrackAction('playbackResumed');
+      if (intent === 'start') notifyTrackAction('playbackStarted');
+      playbackIntentRef.current = null;
+    };
+    const onPause = () => {
+      setIsPlaying(false);
+      if (playbackIntentRef.current === 'pause') notifyTrackAction('playbackPaused');
+      if (playbackIntentRef.current === 'pause') playbackIntentRef.current = null;
+    };
 
     AudioManager.on('loadedmetadata', onLoadedMetadata);
     AudioManager.on('timeupdate', onTimeUpdate);
@@ -205,8 +249,10 @@ export default function LibraryPage() {
   useEffect(() => {
     const shouldLoad = currentTrack?.playUrl && isCurrentTrackReady;
     if (shouldLoad) {
-      AudioManager.loadTrack(currentTrack);
-      setDuration(Number(currentTrack.duration) || 0);
+      const alreadyLoaded = AudioManager.currentTrack?.id === currentTrack.id
+        && AudioManager.currentTrack?.playUrl === currentTrack.playUrl;
+      if (!alreadyLoaded) AudioManager.loadTrack(currentTrack);
+      setDuration(AudioManager.getDuration() || Number(currentTrack.duration) || 0);
     } else {
       AudioManager.loadTrack(null);
       setCurrentTime(0);
@@ -219,7 +265,9 @@ export default function LibraryPage() {
   useEffect(() => {
     if (!currentTrack?.playUrl || !isCurrentTrackReady) return;
     if (isPlaying) {
-      AudioManager.play().catch(() => setIsPlaying(false));
+      AudioManager.play().then((started) => {
+        if (!started) setIsPlaying(false);
+      });
     } else {
       AudioManager.pause();
     }
@@ -250,21 +298,9 @@ export default function LibraryPage() {
   useEffect(() => {
     let savedVolume = volume;
     const handlers = {
-      togglePlay: () => AudioManager.togglePlay(),
-      next: () => {
-        const nextTrack = QueueStore.next();
-        if (nextTrack) {
-          AudioManager.loadTrack(nextTrack);
-          setIsPlaying(true);
-        }
-      },
-      previous: () => {
-        const prevTrack = QueueStore.previous();
-        if (prevTrack) {
-          AudioManager.loadTrack(prevTrack);
-          setIsPlaying(true);
-        }
-      },
+      togglePlay,
+      next: playNext,
+      previous: playPrev,
       seekForward: (seconds) => AudioManager.seek(AudioManager.getCurrentTime() + seconds),
       seekBackward: (seconds) => AudioManager.seek(AudioManager.getCurrentTime() - seconds),
       volumeUp: (delta) => {
@@ -297,37 +333,70 @@ export default function LibraryPage() {
       seekToPercent: (percent) => AudioManager.seek((duration || 0) * (percent / 100)),
     };
     return setupKeyboardShortcuts(handlers);
-  }, [volume, shuffle, repeatMode, duration]);
+  }, [volume, shuffle, repeatMode, duration, togglePlay, playNext, playPrev]);
 
   // --- Функции управления плеером ---
   function playTrackByIndex(index) {
     const q = QueueStore.getQueue();
+    if (!q.length) {
+      notifyTrackAction('queueEmpty');
+      return;
+    }
     if (index < 0 || index >= q.length) return;
     const track = q[index];
     if (track?.status && track.status !== 'ready') {
-      showToast(`Трек ещё не готов: ${track.status}`, 'error');
+      notifyTrackAction(['pending', 'processing', 'downloading', 'queued', 'waiting_download'].includes(track.status)
+        ? 'playbackLoading'
+        : 'playbackUnavailable');
       return;
     }
     if (!track?.playUrl) {
-      showToast('Этот трек пока не доступен для локального прослушивания', 'error');
+      notifyTrackAction('playbackUnavailable');
       return;
     }
+    if (AudioManager.currentTrack?.id === track.id && AudioManager.isPlaying) {
+      notifyTrackAction('playbackAlreadyPlaying');
+      return;
+    }
+    playbackIntentRef.current = AudioManager.currentTrack?.id === track.id && AudioManager.getCurrentTime() > 0
+      ? 'resume'
+      : 'start';
     QueueStore.setCurrentIndex(index);
     setIsPlaying(true);
   }
 
   function playNext() {
     const q = QueueStore.getQueue();
-    if (!q.length) return;
+    if (!q.length) {
+      notifyTrackAction('queueEmpty');
+      return;
+    }
     const nextTrack = QueueStore.next();
-    if (nextTrack) setIsPlaying(true);
+    if (nextTrack?.id === currentTrack?.id) {
+      notifyTrackAction('queueNextAlready');
+      return;
+    }
+    if (nextTrack) {
+      playbackIntentRef.current = 'start';
+      setIsPlaying(true);
+    } else {
+      notifyTrackAction('playbackUnavailable');
+    }
   }
 
   function playPrev() {
     const q = QueueStore.getQueue();
-    if (!q.length) return;
+    if (!q.length) {
+      notifyTrackAction('queueEmpty');
+      return;
+    }
     const prevTrack = QueueStore.previous();
-    if (prevTrack) setIsPlaying(true);
+    if (prevTrack) {
+      playbackIntentRef.current = 'start';
+      setIsPlaying(true);
+    } else {
+      notifyTrackAction('playbackUnavailable');
+    }
   }
 
   function togglePlay() {
@@ -335,9 +404,22 @@ export default function LibraryPage() {
       const q = QueueStore.getQueue();
       const firstPlayable = q.findIndex((track) => track.playUrl);
       if (firstPlayable >= 0) playTrackByIndex(firstPlayable);
+      else if (!q.length) notifyTrackAction('queueEmpty');
+      else notifyTrackAction('playbackUnavailable');
       return;
     }
-    setIsPlaying((prev) => !prev);
+    if (isPlaying) {
+      playbackIntentRef.current = 'pause';
+      AudioManager.pause();
+      setIsPlaying(false);
+      notifyTrackAction('playbackPaused');
+      playbackIntentRef.current = null;
+      return;
+    }
+    playbackIntentRef.current = AudioManager.currentTrack?.id === currentTrack.id && AudioManager.getCurrentTime() > 0
+      ? 'resume'
+      : 'start';
+    setIsPlaying(true);
   }
 
   function seekTo(value) {
@@ -369,37 +451,153 @@ export default function LibraryPage() {
   }
 
   function handlePlayFromLibrary(track) {
-    const idx = queueTracks.findIndex((t) => t.id === track.id);
+    const currentQueue = QueueStore.getQueue();
+    const idx = currentQueue.findIndex((t) => String(t.id) === String(track.id));
     if (idx >= 0) {
       playTrackByIndex(idx);
       return;
     }
     QueueStore.addTrack(track);
-    setQueueTracks(QueueStore.getQueue());
-    const newIdx = QueueStore.getQueue().length - 1;
+    const updatedQueue = QueueStore.getQueue();
+    setQueueTracks(updatedQueue);
+    const newIdx = updatedQueue.findIndex((item) => String(item.id) === String(track.id));
+    if (newIdx < 0) {
+      notifyTrackAction('queueDuplicate');
+      return;
+    }
+    playbackIntentRef.current = 'start';
     QueueStore.setCurrentIndex(newIdx);
     setIsPlaying(true);
   }
 
   function handleAddToQueue(track) {
-    const idx = queueTracks.findIndex((t) => t.id === track.id);
+    const idx = QueueStore.getQueue().findIndex((t) => String(t.id) === String(track.id));
     if (idx >= 0) {
-      showToast('Трек уже в очереди', 'info');
+      notifyTrackAction('queueDuplicate');
       return;
     }
     QueueStore.addTrack(track);
     setQueueTracks(QueueStore.getQueue());
-    showToast('Трек добавлен в очередь', 'success');
+    notifyTrackAction('queueAdded');
   }
 
   function handleRemoveFromQueue(trackId) {
+    if (!QueueStore.getQueue().some((track) => track.id === trackId)) return;
     QueueStore.removeTrack(trackId);
     setQueueTracks(QueueStore.getQueue());
+    notifyTrackAction('queueRemoved');
   }
 
   function handleClearQueue() {
+    if (!QueueStore.getQueue().length) {
+      notifyTrackAction('queueEmpty');
+      return;
+    }
     QueueStore.clearQueue();
     setQueueTracks([]);
+    notifyTrackAction('queueCleared');
+  }
+
+  async function handleToggleFavorite(track) {
+    const isFavorite = favoriteOverrides[track.id] ?? track.isFavorite;
+    try {
+      const response = await authFetch(`/api/player/library/${track.id}/favorite`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_favorite: !isFavorite }),
+      });
+      if (!response.ok) {
+        notifyTrackAction('favoriteError');
+        return;
+      }
+      const result = await response.json();
+      setFavoriteOverrides((current) => ({ ...current, [track.id]: result.is_favorite }));
+      if (result.is_favorite) {
+        notifyTrackAction(result.changed ? 'favoriteAdded' : 'favoriteAlreadyAdded');
+      } else {
+        notifyTrackAction('favoriteRemoved');
+      }
+    } catch {
+      notifyTrackAction('favoriteError');
+    }
+  }
+
+  async function handleCreatePlaylist() {
+    const name = playlistName.trim();
+    if (!name) {
+      notifyTrackAction('playlistNameEmpty');
+      return;
+    }
+    setPlaylistBusy(true);
+    try {
+      const response = await authFetch('/api/player/playlists', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      if (response.status === 409) {
+        notifyTrackAction('playlistNameExists');
+        return;
+      }
+      if (!response.ok) {
+        notifyTrackAction('playlistError');
+        return;
+      }
+      const playlist = await response.json();
+      setPlaylists((current) => [playlist, ...current]);
+      setPlaylistToAdd(String(playlist.id));
+      setPlaylistName('');
+      setShowCreatePlaylist(false);
+      notifyTrackAction('playlistCreated');
+    } catch {
+      notifyTrackAction('playbackOffline');
+    } finally {
+      setPlaylistBusy(false);
+    }
+  }
+
+  async function handleAddTrackToPlaylist() {
+    if (!playlistTrack || !playlistToAdd) {
+      notifyTrackAction('playlistNotFound');
+      return;
+    }
+    setPlaylistBusy(true);
+    try {
+      const response = await authFetch(`/api/player/playlists/${playlistToAdd}/tracks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ track_id: playlistTrack.id }),
+      });
+      if (response.status === 409) {
+        notifyTrackAction('playlistDuplicate');
+        return;
+      }
+      if (response.status === 403) {
+        notifyTrackAction('playlistForbidden');
+        return;
+      }
+      if (response.status === 404) {
+        const error = await response.json().catch(() => ({}));
+        notifyTrackAction(String(error.detail || '').toLowerCase().includes('playlist')
+          ? 'playlistNotFound'
+          : 'playbackNotFound');
+        return;
+      }
+      if (!response.ok) {
+        notifyTrackAction('playlistError');
+        return;
+      }
+      const updatedPlaylist = await response.json();
+      setPlaylists((current) => current.map((item) => (
+        item.id === updatedPlaylist.id ? updatedPlaylist : item
+      )));
+      notifyTrackAction('playlistAdded', { name: updatedPlaylist.name });
+      setPlaylistTrack(null);
+    } catch {
+      notifyTrackAction('playbackOffline');
+    } finally {
+      setPlaylistBusy(false);
+    }
   }
 
   function handleEditTrack(track) {
@@ -471,12 +669,14 @@ export default function LibraryPage() {
       const newTrack = data?.track;
       if (newTrack) {
         const normalized = normalizeLibraryTrack(newTrack, token);
-        const alreadyInQueue = QueueStore.getQueue().find((t) => t.id === normalized.id);
-        if (!alreadyInQueue) {
-          QueueStore.addTrack(normalized);
-          setQueueTracks(QueueStore.getQueue());
+        const alreadyInQueue = QueueStore.getQueue().find((t) => String(t.id) === String(normalized.id));
+        if (alreadyInQueue) {
+          notifyTrackAction('queueDuplicate');
+          return;
         }
-        showToast('Трек добавлен в очередь', 'success');
+        QueueStore.addTrack(normalized);
+        setQueueTracks(QueueStore.getQueue());
+        notifyTrackAction('queueAdded');
       } else {
         showToast('Трек добавлен в библиотеку', 'success');
       }
@@ -597,7 +797,7 @@ export default function LibraryPage() {
             Войдите в аккаунт, чтобы загружать файлы и слушать их в локальном плеере.
           </p>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-            <button className="btn btn-accent" onClick={() => (window.location.href = '/login')}>
+            <button className="btn btn-accent" onClick={() => navigate('/login')}>
               <i className="fa-solid fa-right-to-bracket" /> Войти
             </button>
             <button className="btn" onClick={() => window.location.reload()}>
@@ -611,7 +811,6 @@ export default function LibraryPage() {
 
   return (
     <>
-      <div id="toast-container" />
       <div className="library-layout">
         <Sidebar activePage="player" />
 
@@ -624,6 +823,9 @@ export default function LibraryPage() {
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <label className="btn" htmlFor="localFileInput"><i className="fa-solid fa-file-audio" /> Загрузить файл</label>
               <button className="btn" onClick={() => setShowAddUrlModal(true)}><i className="fa-solid fa-plus" /> Добавить по ссылке</button>
+              <button className="btn" onClick={() => { setPlaylistName(''); setShowCreatePlaylist(true); }}>
+                <i className="fa-solid fa-list-music" /> Создать плейлист
+              </button>
               <button
                 className={`btn${showLyrics ? ' btn-accent' : ''}`}
                 type="button"
@@ -658,6 +860,7 @@ export default function LibraryPage() {
               track={currentTrack}
               currentTime={currentTime}
               onSeek={seekTo}
+              canManage={canManageCurrentLyrics}
             />
           )}
 
@@ -669,64 +872,36 @@ export default function LibraryPage() {
               <input className="input" type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch()} placeholder="Поиск Deezer / Spotify / YouTube / SoundCloud..." />
               <button className="btn btn-accent" onClick={doSearch}><i className="fa-solid fa-magnifying-glass" /> Найти</button>
             </div>
-            <div className="search-results" id="searchResults">
-              {searchLoading && <div style={{ gridColumn: '1/-1', display: 'flex', justifyContent: 'center', padding: 30 }}><div className="spinner" style={{ width: 28, height: 28, borderWidth: 2 }} /></div>}
-              {!searchLoading && (
-                <>
-                  <div className="search-provider-section">
-                    <h3>Deezer + Spotify + YouTube</h3>
-                    {searchErrors.spotify && <p className="text-muted">Spotify временно недоступен</p>}
-                    {(!providerResults.deezer.length && !providerResults.spotify.length && !providerResults.youtube.length) && <div className="empty-state"><p>В верхней секции ничего не найдено</p></div>}
-                    {[...providerResults.deezer, ...providerResults.spotify, ...providerResults.youtube].map((t) => {
-                      const playable = t.provider === 'deezer' || (t.availability !== 'RESTRICTED'
-                        && t.availability !== 'METADATA_ONLY'
-                        && t.availability !== 'PREVIEW_ONLY');
-                      return (
-                      <div key={`${t.provider}-${t.id}`} className="search-result-card glass glass-secondary">
-                        <div className="search-result-thumb">{t.thumbnail ? <img src={getImageUrl(t.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}</div>
-                        <div className="search-result-info">
-                          <div className="search-result-title">{t.title}</div>
-                          <div className="search-result-sub">{t.artist || 'Unknown'} · {t.duration ? formatTime(t.duration) : '—'} · {t.provider}</div>
-                          <div className="search-result-actions">
-                            <button className="search-result-add" onClick={() => playSearchResult(t)} disabled={!playable} title={!playable ? 'Трек недоступен' : (t.provider === 'deezer' ? 'Скачать через Deezer DL и добавить в очередь' : 'Добавить в очередь')}><i className="fa-solid fa-play" /> Играть</button>
-                            <button className="search-result-add" onClick={() => handleAddTrackFromSearch(t)} disabled={!playable} title={t.provider === 'deezer' ? 'Скачать через Deezer DL в медиатеку' : 'Добавить в библиотеку'}><i className="fa-solid fa-bookmark" /> В библиотеку</button>
-                            <button className="search-result-add" onClick={() => handleAddSearchToQueue(t)} disabled={!playable}><i className="fa-solid fa-plus" /> В очередь</button>
-                            <button className="search-result-add" onClick={() => openOriginal(t)}><i className="fa-solid fa-arrow-up-right-from-square" /> Оригинал</button>
-                          </div>
-                        </div>
-                      </div>);
-                    })}
-                  </div>
-                  <div className="search-provider-section search-provider-section-soundcloud">
-                    <h3>SoundCloud</h3>
-                    {!providerResults.soundcloud.length && <div className="empty-state"><p>SoundCloud: ничего не найдено</p></div>}
-                    {providerResults.soundcloud.map((t) => {
-                      const drmRestricted = String(t.availability || '').toUpperCase() === 'RESTRICTED';
-                      return (
-                  <div key={`${t.provider}-${t.id}`} className="search-result-card glass glass-secondary">
+            <div className="search-results search-results-list" id="searchResults">
+              {searchLoading && <div className="search-results-status"><div className="spinner" />Ищем треки…</div>}
+              {!searchLoading && otherProvidersLoading && <div className="search-results-status">Проверяем другие источники…</div>}
+              {!searchLoading && !otherProvidersLoading && searchQuery.trim() && !searchResults.length && (
+                <div className="empty-state"><i className="fa-solid fa-magnifying-glass" /><p>{Object.keys(searchErrors).length ? 'Источники поиска временно недоступны' : 'Ничего не найдено'}</p></div>
+              )}
+              {!searchQuery.trim() && !searchResults.length && <div className="empty-state"><i className="fa-solid fa-music" /><p>Введите название трека или исполнителя</p></div>}
+              {searchResults.map((track) => {
+                const provider = String(track.provider || track.source || '').toLowerCase();
+                const availability = String(track.availability || '').toUpperCase();
+                const playable = provider === 'deezer' || !['RESTRICTED', 'METADATA_ONLY', 'PREVIEW_ONLY'].includes(availability);
+                return (
+                  <div key={`${provider}-${track.id}`} className="search-result-card glass glass-secondary">
                     <div className="search-result-thumb">
-                      {t.thumbnail ? <img src={getImageUrl(t.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" style={{ fontSize: '2rem', color: 'var(--accent)', opacity: 0.4 }} />}
+                      {track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
                     </div>
                     <div className="search-result-info">
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <div className="search-result-title">{t.title}</div>
-                      </div>
-                      <div className="search-result-sub">{t.duration ? formatTime(t.duration) : '—'}</div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <button className="search-result-add" onClick={() => handleAddTrackFromSearch(t)} disabled={drmRestricted} title={drmRestricted ? 'Источник сообщил о защите' : 'Добавить в библиотеку'}>
-                          <i className="fa-solid fa-bookmark" /> В библиотеку
-                        </button>
-                        <button className="search-result-add" onClick={() => playSearchResult(t)} disabled={drmRestricted} style={{ background: 'var(--accent)', color: '#fff' }}>
-                          <i className="fa-solid fa-plus" /> В очередь
-                        </button>
-                        <button className="search-result-add" onClick={() => openOriginal(t)}><i className="fa-solid fa-arrow-up-right-from-square" /> Оригинал</button>
+                      <div className="search-result-title">{track.title || track.name || 'Без названия'}</div>
+                      <div className="search-result-sub">{track.artist || track.uploader || 'Unknown'} · {track.duration ? formatTime(track.duration) : '—'}</div>
+                      <div className="search-result-actions">
+                        <span className="search-provider-badge">{provider || 'источник'}</span>
+                        <button className="search-result-add" onClick={() => playSearchResult(track)} disabled={!playable} title={!playable ? 'Трек недоступен' : 'Добавить в очередь'}><i className="fa-solid fa-play" /> Играть</button>
+                        <button className="search-result-add" onClick={() => handleAddTrackFromSearch(track)} disabled={!playable} title="Добавить в библиотеку"><i className="fa-solid fa-bookmark" /> В библиотеку</button>
+                        <button className="search-result-add" onClick={() => handleAddSearchToQueue(track)} disabled={!playable}><i className="fa-solid fa-plus" /> В очередь</button>
+                        <button className="search-result-add" onClick={() => openOriginal(track)}><i className="fa-solid fa-arrow-up-right-from-square" /> Оригинал</button>
                       </div>
                     </div>
-                  </div>);
-                    })}
                   </div>
-                </>
-              )}
+                );
+              })}
             </div>
           </div>
 
@@ -783,6 +958,24 @@ export default function LibraryPage() {
                         <button className="track-act-btn" onClick={() => handlePlayFromLibrary(track)} title="Слушать"><i className="fa-solid fa-play" /></button>
                       )}
                       <button className="track-act-btn" onClick={() => handleAddToQueue(track)} title="Добавить в очередь"><i className="fa-solid fa-plus" /></button>
+                      <button
+                        className={`track-act-btn${(favoriteOverrides[track.id] ?? track.isFavorite) ? ' favorited' : ''}`}
+                        onClick={() => handleToggleFavorite(track)}
+                        title={(favoriteOverrides[track.id] ?? track.isFavorite) ? 'Убрать из избранного' : 'В избранное'}
+                        aria-pressed={favoriteOverrides[track.id] ?? track.isFavorite}
+                      >
+                        <i className="fa-solid fa-heart" />
+                      </button>
+                      <button
+                        className="track-act-btn"
+                        onClick={() => {
+                          setPlaylistTrack(track);
+                          if (!playlistToAdd && playlists.length) setPlaylistToAdd(String(playlists[0].id));
+                        }}
+                        title="Добавить в плейлист"
+                      >
+                        <i className="fa-solid fa-list-music" />
+                      </button>
                       <button className="track-act-btn" onClick={() => handleEditTrack(track)} title="Редактировать"><i className="fa-solid fa-pen" /></button>
                       {track.canRedownload && (
                         <button className="track-act-btn" onClick={() => handleRedownloadTrack(track)} title="Скачать заново" disabled={redownloadingId === track.id}>
@@ -871,6 +1064,71 @@ export default function LibraryPage() {
                 }
               }}>Добавить</button>
               <button className="btn w-full" onClick={() => setShowAddUrlModal(false)}>Отмена</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {playlistTrack && !showCreatePlaylist && (
+        <div
+          className="modal-overlay open"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !playlistBusy) setPlaylistTrack(null);
+          }}
+        >
+          <div className="glass glass-primary modal" role="dialog" aria-modal="true" aria-labelledby="add-to-playlist-title">
+            <h3 id="add-to-playlist-title" style={{ marginBottom: 8, fontSize: '1rem', fontWeight: 700 }}>Добавить в плейлист</h3>
+            <p className="text-sm text-muted" style={{ marginBottom: 16 }}>{playlistTrack.title}</p>
+            {!playlists.length ? (
+              <>
+                <p className="text-sm text-muted" style={{ marginBottom: 16 }}>Сначала создайте плейлист.</p>
+                <button className="btn btn-accent w-full" onClick={() => { setPlaylistName(''); setShowCreatePlaylist(true); }}>
+                  Создать плейлист
+                </button>
+              </>
+            ) : (
+              <>
+                <select className="input" value={playlistToAdd} onChange={(event) => setPlaylistToAdd(event.target.value)} style={{ marginBottom: 14 }}>
+                  {playlists.map((playlist) => <option key={playlist.id} value={playlist.id}>{playlist.name}</option>)}
+                </select>
+                <div style={{ display: 'flex', gap: 10 }}>
+                  <button className="btn btn-accent w-full" disabled={playlistBusy} onClick={handleAddTrackToPlaylist}>
+                    {playlistBusy ? 'Добавляем…' : 'Добавить'}
+                  </button>
+                  <button className="btn w-full" disabled={playlistBusy} onClick={() => setPlaylistTrack(null)}>Отмена</button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {showCreatePlaylist && (
+        <div
+          className="modal-overlay open"
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !playlistBusy) setShowCreatePlaylist(false);
+          }}
+        >
+          <div className="glass glass-primary modal" role="dialog" aria-modal="true" aria-labelledby="create-playlist-title">
+            <h3 id="create-playlist-title" style={{ marginBottom: 16, fontSize: '1rem', fontWeight: 700 }}>Новый плейлист</h3>
+            <input
+              className="input"
+              maxLength={120}
+              value={playlistName}
+              onChange={(event) => setPlaylistName(event.target.value)}
+              onKeyDown={(event) => { if (event.key === 'Enter' && !playlistBusy) handleCreatePlaylist(); }}
+              placeholder="Название плейлиста"
+              style={{ marginBottom: 14 }}
+              autoFocus
+            />
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button className="btn btn-accent w-full" disabled={playlistBusy} onClick={handleCreatePlaylist}>
+                {playlistBusy ? 'Создаём…' : 'Создать'}
+              </button>
+              <button className="btn w-full" disabled={playlistBusy} onClick={() => setShowCreatePlaylist(false)}>Отмена</button>
             </div>
           </div>
         </div>

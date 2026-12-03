@@ -1,10 +1,13 @@
 import { getImageUrl } from '../utils/image';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import RoomLobby from '../components/RoomLobby';
 import Equalizer from '../components/Equalizer';
 import { getToken } from '../utils/auth';
 import { createRoomWebSocket } from '../utils/roomWebSocket';
+import { clearRoomPlayback, updateRoomPlayback } from '../utils/roomPlaybackStore';
 import { showToast } from '../utils/toast';
+import { notifyTrackAction } from '../utils/trackActions';
 
 function normalizeTrack(track) {
   const next = { ...(track || {}) };
@@ -30,29 +33,70 @@ function roomIdFromUrl() {
   return new URLSearchParams(window.location.search).get('room_id');
 }
 
-export default function RoomPage() {
-  const roomId = useMemo(roomIdFromUrl, []);
+export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSession }) {
+  const navigate = useNavigate();
+  const roomId = roomIdProp !== undefined ? roomIdProp : roomIdFromUrl();
   const token = getToken();
   const [joined, setJoined] = useState(false);
   const [room, setRoom] = useState(null);
   const [user, setUser] = useState(null);
-  const [role, setRole] = useState('listener');
   const [queue, setQueue] = useState([]);
   const [currentTrack, setCurrentTrack] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [position, setPosition] = useState(0);
+  const [isListening, setIsListening] = useState(true);
+  const [playbackRoomId, setPlaybackRoomId] = useState(roomId);
   const [listeners, setListeners] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatText, setChatText] = useState('');
-  const [trackUrl, setTrackUrl] = useState('');
   const [connected, setConnected] = useState(false);
   const wsRef = useRef(null);
   const audioRef = useRef(null);
   const currentTrackIdRef = useRef(null);
+  const previousRoomIdRef = useRef(roomId);
   const playbackRateResetRef = useRef(null);
+  const joinConfirmedRef = useRef(false);
+  const connectionEstablishedRef = useRef(false);
+  const manualLeavingRef = useRef(false);
+  const roomClosedRef = useRef(false);
+  const roomSocketGenerationRef = useRef(0);
+  const isActiveRef = useRef(isActive);
+  const onEndSessionRef = useRef(onEndSession);
 
-  const canControl = role === 'owner' || role === 'admin';
+  useEffect(() => {
+    isActiveRef.current = isActive;
+    onEndSessionRef.current = onEndSession;
+  }, [isActive, onEndSession]);
+
   const authHeaders = { Authorization: `Bearer ${token}` };
+
+  useEffect(() => {
+    if (token || !joined) return;
+    audioRef.current?.pause();
+    clearRoomPlayback(roomId);
+    setJoined(false);
+    setCurrentTrack(null);
+    setIsPlaying(false);
+    onEndSessionRef.current?.();
+  }, [token]);
+
+  useEffect(() => {
+    if (previousRoomIdRef.current === roomId) return;
+    previousRoomIdRef.current = roomId;
+    setPlaybackRoomId(roomId);
+    currentTrackIdRef.current = null;
+    setRoom(null);
+    setQueue([]);
+    setCurrentTrack(null);
+    setIsPlaying(false);
+    setPosition(0);
+    setIsListening(true);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    }
+  }, [roomId]);
 
   async function loadRoom() {
     const response = await fetch(`/rooms/${roomId}`);
@@ -82,82 +126,184 @@ export default function RoomPage() {
     if (typeof data.is_playing === 'boolean') setIsPlaying(data.is_playing);
     else if (data.playback_state) setIsPlaying(data.playback_state === 'playing');
     if (data.position !== undefined) setPosition(Number(data.position) || 0);
-    if (data.user_role) {
-      const nextRole = String(data.user_role).toLowerCase();
-      setRole(nextRole.includes('admin') || nextRole.includes('owner') ? 'owner' : 'listener');
-    }
   }
 
   useEffect(() => {
     if (!joined || !roomId || !token) return undefined;
     let cancelled = false;
+    let shouldLeaveOnCleanup = true;
+    let websocket = null;
+    const generation = ++roomSocketGenerationRef.current;
+    manualLeavingRef.current = false;
+    roomClosedRef.current = false;
+    connectionEstablishedRef.current = false;
 
     (async () => {
       try {
-        await fetch(`/rooms/${roomId}/join`, { method: 'POST', headers: authHeaders });
+        if (!joinConfirmedRef.current) {
+          const joinResponse = await fetch(`/rooms/${roomId}/join`, { method: 'POST', headers: authHeaders });
+          if (!joinResponse.ok) {
+            shouldLeaveOnCleanup = false;
+            const error = await joinResponse.json().catch(() => ({}));
+            const detail = String(error.detail || '');
+            if (joinResponse.status === 404) notifyTrackAction('roomNotFound');
+            else if (joinResponse.status === 409 || /full|capacity/i.test(detail)) notifyTrackAction('roomFull');
+            else if (joinResponse.status === 403) notifyTrackAction('roomForbidden');
+            else if (joinResponse.status >= 500) notifyTrackAction('playbackOffline');
+            else showToast(detail || 'Не удалось войти в комнату', 'error');
+            if (!cancelled) setJoined(false);
+            return;
+          }
+          const joinResult = await joinResponse.json().catch(() => ({}));
+          if (joinResult.already_joined) notifyTrackAction('roomAlreadyJoined');
+        }
+        joinConfirmedRef.current = false;
         const [roomResponse, userResponse] = await Promise.all([
           fetch(`/rooms/${roomId}`),
           fetch('/auth/me', { headers: authHeaders }),
         ]);
         if (cancelled) return;
-        if (roomResponse.ok) {
-          const data = await roomResponse.json();
-          setRoom(data);
-          document.title = `${data.name || 'Комната'} - Omni Player`;
+        if (!roomResponse.ok) {
+          if (roomResponse.status === 404) notifyTrackAction('roomNotFound');
+          else notifyTrackAction('playbackOffline');
+          setJoined(false);
+          return;
         }
-        if (userResponse.ok) setUser(await userResponse.json());
+        const roomData = await roomResponse.json();
+        setRoom(roomData);
+        document.title = `${roomData.name || 'Комната'} - Omni Player`;
+        let currentUserId = null;
+        if (userResponse.ok) {
+          const currentUser = await userResponse.json();
+          currentUserId = currentUser.id;
+          setUser(currentUser);
+        }
         await loadListeners();
+        if (cancelled) return;
+
+        websocket = createRoomWebSocket({
+          roomId,
+          token,
+          onOpen: () => {
+            if (generation !== roomSocketGenerationRef.current) return;
+            if (connectionEstablishedRef.current) notifyTrackAction('roomReconnected');
+            connectionEstablishedRef.current = true;
+            setConnected(true);
+          },
+          onClose: () => {
+            if (generation !== roomSocketGenerationRef.current) return;
+            setConnected(false);
+            if (connectionEstablishedRef.current && !manualLeavingRef.current && !roomClosedRef.current) {
+              notifyTrackAction('roomDisconnected');
+            }
+          },
+          onMessage: (data, message) => {
+            if (generation !== roomSocketGenerationRef.current) return;
+            if (message.type === 'room_closed') {
+              roomClosedRef.current = true;
+              notifyTrackAction('roomClosed');
+              audioRef.current?.pause();
+              clearRoomPlayback(roomId);
+              setJoined(false);
+              onEndSessionRef.current?.();
+              if (isActiveRef.current) navigate('/', { replace: true });
+              wsRef.current?.close('room-closed');
+              return;
+            }
+
+            if (message.type === 'error') {
+              const reason = String(data.reason || data.message || '').toLowerCase();
+              if (reason.includes('track') && reason.includes('not found')) notifyTrackAction('playbackNotFound');
+              else if (reason.includes('not found')) notifyTrackAction('roomNotFound');
+              else if (reason.includes('full')) notifyTrackAction('roomFull');
+              else if (reason.includes('already')) notifyTrackAction('roomAlreadyJoined');
+              else if (reason.includes('permission') || reason.includes('authoriz')) notifyTrackAction('roomForbidden');
+              else showToast(data.message || data.reason || 'Команда не выполнена', 'error');
+            }
+            if (message.type === 'command_result' && data.command === 'playback_control' && data.ok) {
+              if (data.action === 'pause') notifyTrackAction('playbackPaused');
+              if (data.action === 'play' || data.action === 'next') notifyTrackAction('playbackStarted');
+            }
+
+            if (
+              (message.type === 'track_change' || message.type === 'track_changed')
+              && data.changed_by_user_id != null
+              && currentUserId != null
+              && Number(data.changed_by_user_id) !== Number(currentUserId)
+            ) {
+              notifyTrackAction('roomTrackChanged');
+            }
+
+            if (message.type === 'room_state' || message.type === 'track_change' || message.type === 'track_changed') {
+              applySnapshot(data);
+            }
+            if (message.type === 'track_sync') {
+              const trackId = Number(data.track_id);
+              const serverTime = Date.parse(data.server_time || '');
+              const networkElapsed = Number.isFinite(serverTime) ? Math.max(0, (Date.now() - serverTime) / 1000) : 0;
+              const targetPosition = Number(data.position) + (data.is_playing ? networkElapsed : 0);
+
+              if (!trackId || trackId === currentTrackIdRef.current) {
+                setPosition(targetPosition);
+                setIsPlaying(Boolean(data.is_playing));
+              }
+            }
+            if (message.type === 'queue_updated' || message.type === 'queue_reordered') {
+              if (Array.isArray(data.queue)) setQueue(data.queue.map(normalizeTrack));
+              if (
+                data.updated_by_user_id != null
+                && currentUserId != null
+                && Number(data.updated_by_user_id) !== Number(currentUserId)
+              ) {
+                notifyTrackAction('roomQueueUpdated');
+              }
+            }
+            if (message.type === 'chat') setChatMessages((previous) => [...previous, data]);
+            if (message.type === 'chat_history') setChatMessages(Array.isArray(data) ? data : data.messages || []);
+            if (message.type === 'user_count') loadListeners();
+          },
+        });
+        wsRef.current = websocket;
       } catch {
-        if (!cancelled) showToast('Не удалось загрузить комнату', 'error');
+        if (!cancelled) notifyTrackAction('playbackOffline');
       }
     })();
 
-    const websocket = createRoomWebSocket({
-      roomId,
-      token,
-      onOpen: () => setConnected(true),
-      onClose: () => setConnected(false),
-      onMessage: (data, message) => {
-        console.log('[ROOM WS]', message.type, data);
-
-        if (message.type === 'room_state' || message.type === 'track_change' || message.type === 'track_changed') {
-          applySnapshot(data);
-        }
-        if (message.type === 'track_sync') {
-          const trackId = Number(data.track_id);
-          const serverTime = Date.parse(data.server_time || '');
-          const networkElapsed = Number.isFinite(serverTime) ? Math.max(0, (Date.now() - serverTime) / 1000) : 0;
-          const targetPosition = Number(data.position) + (data.is_playing ? networkElapsed : 0);
-
-          if (!trackId || trackId === currentTrackIdRef.current) {
-            setPosition(targetPosition);
-            setIsPlaying(Boolean(data.is_playing));
-          }
-        }
-        if (message.type === 'queue_updated' || message.type === 'queue_reordered') {
-          if (Array.isArray(data.queue)) setQueue(data.queue.map(normalizeTrack));
-        }
-        if (message.type === 'chat') {
-          setChatMessages((previous) => [...previous, data]);
-        }
-        if (message.type === 'chat_history') {
-          setChatMessages(Array.isArray(data) ? data : data.messages || []);
-        }
-        if (message.type === 'user_count') loadListeners();
-      },
-    });
-    wsRef.current = websocket;
-
     return () => {
       cancelled = true;
-      websocket.close('room-page-unmount');
-      fetch(`/rooms/${roomId}/leave`, { method: 'POST', keepalive: true, headers: authHeaders }).catch(() => {});
+      if (generation === roomSocketGenerationRef.current) roomSocketGenerationRef.current += 1;
+      websocket?.close('room-page-unmount');
+      if (shouldLeaveOnCleanup && !manualLeavingRef.current && !roomClosedRef.current) {
+        fetch(`/rooms/${roomId}/leave`, { method: 'POST', keepalive: true, headers: authHeaders }).catch(() => {});
+      }
     };
-  }, [joined, roomId, token]);
+  }, [joined, roomId, token, navigate]);
 
   useEffect(() => {
     const audio = audioRef.current;
-    if (!audio || !currentTrack) return;
+    if (!audio) return;
+    if (playbackRoomId !== roomId) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      return;
+    }
+    if (!currentTrack) {
+      currentTrackIdRef.current = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      return;
+    }
+    if (!isListening) {
+      audio.pause();
+      if (currentTrackIdRef.current !== null || audio.hasAttribute('src')) {
+        currentTrackIdRef.current = null;
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      return;
+    }
 
     console.log('[AUDIO SYNC]', {
       time: new Date().toISOString(),
@@ -230,7 +376,10 @@ export default function RoomPage() {
 
       audio.play().catch((error) => {
         console.error('[AUDIO PLAY ERROR]', error);
-        showToast('Нажмите Play, чтобы разрешить воспроизведение', 'error');
+        if (error?.name === 'NotAllowedError') showToast('Нажмите Play, чтобы разрешить воспроизведение', 'info');
+        else if (error?.name !== 'AbortError') {
+          notifyTrackAction(navigator.onLine ? 'playbackLoadError' : 'playbackOffline');
+        }
       });
     } else {
       console.log('[AUDIO PAUSE REQUEST]', {
@@ -241,7 +390,7 @@ export default function RoomPage() {
       audio.pause();
       audio.playbackRate = 1;
     }
-  }, [currentTrack, isPlaying, position, roomId]);
+  }, [currentTrack, isListening, isPlaying, position, playbackRoomId, roomId]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -251,10 +400,10 @@ export default function RoomPage() {
       // This is only a fast-path hint. The backend validates its own expected end
       // time before advancing, so a listener cannot force a premature track change.
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({
+        wsRef.current.send({
           type: 'playback_ended',
           track_id: currentTrackIdRef.current,
-        }));
+        });
       }
     };
 
@@ -286,16 +435,21 @@ export default function RoomPage() {
       'emptied',
       'error',
     ];
+    const handleAudioError = () => {
+      notifyTrackAction(navigator.onLine ? 'playbackLoadError' : 'playbackOffline');
+    };
 
     events.forEach((eventName) => {
       audio.addEventListener(eventName, logAudioEvent);
     });
+    audio.addEventListener('error', handleAudioError);
     audio.addEventListener('ended', reportEnded);
 
     return () => {
       events.forEach((eventName) => {
         audio.removeEventListener(eventName, logAudioEvent);
       });
+      audio.removeEventListener('error', handleAudioError);
       audio.removeEventListener('ended', reportEnded);
     };
   }, []);
@@ -304,6 +458,15 @@ export default function RoomPage() {
     if (!isPlaying) return undefined;
     const timer = setInterval(() => {
       const audio = audioRef.current;
+
+      if (!isListening) {
+        setPosition((previous) => {
+          const next = previous + 1;
+          const duration = Number(currentTrack?.duration) || 0;
+          return duration > 0 ? Math.min(next, duration) : next;
+        });
+        return;
+      }
 
       console.log('[AUDIO TIMER]', {
         time: new Date().toISOString(),
@@ -318,56 +481,61 @@ export default function RoomPage() {
       if (audio && !audio.paused) setPosition(audio.currentTime);
     }, 1000);
     return () => clearInterval(timer);
-  }, [isPlaying]);
+  }, [currentTrack?.duration, isListening, isPlaying]);
+
+  useEffect(() => {
+    if (!joined || !roomId || playbackRoomId !== roomId) {
+      clearRoomPlayback();
+      return;
+    }
+
+    const audio = audioRef.current;
+    updateRoomPlayback({
+      roomId,
+      track: currentTrack,
+      isPlaying,
+      currentTime: position,
+      duration: Number(currentTrack?.duration) || Number(audio?.duration) || 0,
+      volume: audio?.volume ?? 0.8,
+      isListening,
+      controls: {
+        setListening: (listening) => setIsListening(Boolean(listening)),
+        leave: leaveRoom,
+        setVolume: (volume) => {
+          if (audioRef.current) audioRef.current.volume = Math.max(0, Math.min(1, volume));
+        },
+      },
+    });
+  }, [joined, roomId, playbackRoomId, currentTrack, isPlaying, position, isListening]);
+
+  useEffect(() => () => clearRoomPlayback(roomId), [roomId]);
 
   function send(type, payload = {}) {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      showToast('Подключение к комнате недоступно', 'error');
+      notifyTrackAction('roomDisconnected');
       return false;
     }
-    wsRef.current.send(JSON.stringify({ type, ...payload }));
-    return true;
+    return wsRef.current.send({ type, ...payload });
   }
 
-  function control(action, extra = {}) {
-    if (canControl) send('playback_control', { action, ...extra });
-  }
-
-  function addTrack() {
-    const url = trackUrl.trim();
-    if (!url) return;
-    let source = 'youtube';
-    if (url.toLowerCase().includes('soundcloud.com')) source = 'soundcloud';
-    const payload = {
-      source,
-      source_track_id: url,
-      title: url.split('/').filter(Boolean).pop() || 'Без названия',
-      artist: 'Unknown',
-      duration: 0,
-      stream_url: '',
-      thumbnail: null,
-      genre: null,
-    };
-    fetch(`/rooms/${roomId}/tracks`, {
-      method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).then((response) => {
-      if (!response.ok) throw new Error();
-      setTrackUrl('');
-      showToast('Трек добавлен', 'success');
-    }).catch(() => showToast('Не удалось добавить трек', 'error'));
-  }
-
-  function removeTrack(trackId) {
-    fetch(`/rooms/${roomId}/tracks/${trackId}`, { method: 'DELETE', headers: authHeaders })
-      .then(() => setQueue((items) => items.filter((item) => item.id !== trackId)));
-  }
-
-  function clearQueue() {
-    if (!window.confirm('Очистить всю очередь?')) return;
-    fetch(`/rooms/${roomId}/tracks`, { method: 'DELETE', headers: authHeaders })
-      .then(() => setQueue([]));
+  async function leaveRoom() {
+    manualLeavingRef.current = true;
+    try {
+      const response = await fetch(`/rooms/${roomId}/leave`, {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      if (response.ok) notifyTrackAction('roomLeft');
+      else if (response.status === 404) notifyTrackAction('roomNotFound');
+      else if (response.status === 403) notifyTrackAction('roomForbidden');
+      else notifyTrackAction('roomDisconnected');
+    } catch {
+      notifyTrackAction('playbackOffline');
+    }
+    audioRef.current?.pause();
+    clearRoomPlayback(roomId);
+    onEndSessionRef.current?.();
+    navigate('/');
   }
 
   function sendChat() {
@@ -376,16 +544,36 @@ export default function RoomPage() {
   }
 
   if (!joined) {
-    return <RoomLobby roomId={roomId} onBack={() => { window.location.href = '/'; }} onJoin={() => setJoined(true)} />;
+    return (
+      <>
+        <audio id="audioPlayer" ref={audioRef} preload="none" />
+        {isActive && (
+          <RoomLobby
+            roomId={roomId}
+            onBack={() => {
+              onEndSession?.();
+              navigate('/');
+            }}
+            onJoin={(result) => {
+              joinConfirmedRef.current = Boolean(result?.alreadyJoined);
+              setIsListening(true);
+              setJoined(true);
+            }}
+          />
+        )}
+      </>
+    );
   }
 
   return (
-    <div className="room-page">
+    <>
+      <audio id="audioPlayer" ref={audioRef} preload="none" />
+      <div className={`room-page ${isActive ? '' : 'room-page-hidden'}`}>
       <div className="room-topbar glass glass-secondary glass-refract">
-        <button className="topbar-back glass-tertiary" onClick={() => { window.location.href = '/'; }}><i className="fa-solid fa-arrow-left" /></button>
+        <button className="topbar-back glass-tertiary" onClick={() => navigate('/')}><i className="fa-solid fa-arrow-left" /></button>
         <div className="topbar-title">{room?.name || 'Комната'}</div>
         <div className="topbar-online"><span className="online-dot" />{listeners.length} online</div>
-        <Equalizer audioRef={audioRef} />
+        <Equalizer audioRef={audioRef} isActive={isActive} />
         <button className="topbar-back glass-tertiary" id="themeToggle" title="Переключить тему"><i className="fa-solid fa-moon" id="themeIcon" /></button>
       </div>
 
@@ -405,13 +593,7 @@ export default function RoomPage() {
               <div className="progress-times"><span>{formatTime(position)}</span><span>{formatTime(currentTrack?.duration)}</span></div>
               <div className="progress-bar-wrap"><div className="progress-bar-fill" style={{ width: `${currentTrack?.duration ? Math.min(100, (position / currentTrack.duration) * 100) : 0}%` }} /></div>
             </div>
-            <div className="controls">
-              <button className="ctrl-btn ctrl-btn-sm" disabled={!canControl} onClick={() => control('seek', { seek_position: 0 })}><i className="fa-solid fa-backward-step" /></button>
-              <button className="ctrl-btn ctrl-btn-lg" disabled={!canControl} onClick={() => control(isPlaying ? 'pause' : 'play')}><i className={`fa-solid fa-${isPlaying ? 'pause' : 'play'}`} /></button>
-              <button className="ctrl-btn ctrl-btn-sm" disabled={!canControl} onClick={() => control('next')}><i className="fa-solid fa-forward-step" /></button>
-            </div>
             <div className="volume-row"><i className="fa-solid fa-volume-low" /><input className="volume-slider" type="range" min="0" max="100" defaultValue="80" onChange={(event) => { if (audioRef.current) audioRef.current.volume = Number(event.target.value) / 100; }} /><i className="fa-solid fa-volume-high" /></div>
-            <audio id="audioPlayer" ref={audioRef} preload="none" />
           </section>
 
           <section className="glass glass-secondary coverflow-section">
@@ -428,18 +610,23 @@ export default function RoomPage() {
 
         <aside className="room-right">
           <section className="glass glass-secondary queue-panel">
-            <div className="panel-header"><div className="panel-title"><i className="fa-solid fa-list-music" /> Очередь</div>{canControl && <button className="btn btn-icon" onClick={clearQueue}><i className="fa-solid fa-trash-can" /></button>}</div>
+            <div className="panel-header">
+              <div className="panel-title"><i className="fa-solid fa-list-music" /> Очередь</div>
+              <div className="header-actions">
+                <button className="btn btn-icon" title="Открыть управление на странице Live" onClick={() => navigate(`/live?room_id=${roomId}`)}>
+                  <i className="fa-solid fa-sliders" />
+                </button>
+              </div>
+            </div>
             <div className="queue-list">
               {!queue.length && <div className="empty-state"><i className="fa-solid fa-music" /><p>Очередь пуста</p></div>}
               {queue.map((track) => (
-                <div className={`queue-item ${currentTrack?.id === track.id ? 'active' : ''}`} key={track.id} onClick={() => canControl && send('track_change', { track_id: track.id })}>
+                <div className={`queue-item ${currentTrack?.id === track.id ? 'active' : ''}`} key={track.id}>
                   <div className="queue-thumb">{track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" /> : <i className="fa-solid fa-music" />}</div>
                   <div className="queue-item-info"><div className="queue-item-title">{track.title || 'Без названия'}</div><div className="queue-item-dur">{formatTime(track.duration)}</div></div>
-                  {canControl && <button className="queue-item-del" onClick={(event) => { event.stopPropagation(); removeTrack(track.id); }}><i className="fa-solid fa-xmark" /></button>}
                 </div>
               ))}
             </div>
-            {canControl && <div className="add-track-row"><input className="input" value={trackUrl} onChange={(event) => setTrackUrl(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && addTrack()} placeholder="Ссылка YouTube/SoundCloud" /><button className="btn btn-accent" onClick={addTrack}><i className="fa-solid fa-plus" /></button></div>}
           </section>
 
           <section className="glass glass-secondary chat-panel">
@@ -455,6 +642,7 @@ export default function RoomPage() {
           <section className="glass glass-secondary room-info-bar"><div className="info-pill glass-tertiary"><i className="fa-solid fa-crown" /> <span>{room?.creator_username || room?.creator_id || 'Host'}</span></div><div className="info-pill glass-tertiary"><i className="fa-solid fa-globe" /> <span>{room?.room_type === 'private' ? 'Приватная' : 'Публичная'}</span></div><div className="info-pill glass-tertiary"><i className="fa-solid fa-headphones" /> <span>{listeners.length}</span></div></section>
         </aside>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

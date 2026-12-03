@@ -410,6 +410,7 @@ async def handle_track_change(websocket: WebSocket, room_id: int, user, data: di
         await manager.broadcast_event(room_id, 'track_changed', {
             "track": track_dict,
             "playback_started_at": started_at,
+            "changed_by_user_id": user.id,
         })
 
     except Exception as exc:
@@ -796,7 +797,10 @@ async def handle_reorder_queue(websocket: WebSocket, room_id: int, user, data: d
             _db.close()
 
     queue = await asyncio.to_thread(_db_queue)
-    await manager.broadcast_event(room_id, 'queue_reordered', {"queue": queue})
+    await manager.broadcast_event(room_id, 'queue_reordered', {
+        "queue": queue,
+        "updated_by_user_id": user.id,
+    })
     await websocket.send_json(manager._wrap_event("command_result", {
         "command": "reorder_queue",
         "ok": True,

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { getToken, clearToken } from '../utils/auth';
 import { showToast } from '../utils/toast';
 import { escHtml, formatTime } from '../utils/format';
-import ProfilePage from './ProfilePage';
 import { SkeletonRoomGrid } from '../components/Skeleton';
 import { useSwipe } from '../hooks/useSwipe';
 import Sidebar from '../components/Sidebar';
@@ -21,6 +21,7 @@ const GENRES = [
 ];
 
 export default function HomePage() {
+  const navigate = useNavigate();
   const token = getToken();
   const [page, setPage] = useState('home');
   const [rooms, setRooms] = useState([]);
@@ -64,7 +65,7 @@ export default function HomePage() {
   }, []);
 
   // Swipe navigation (left = next page, right = previous page)
-  const pages = ['home', 'rooms', 'genres', 'profile'];
+  const pages = ['home', 'rooms', 'genres'];
   const currentPageIndex = pages.indexOf(page);
 
   useSwipe(
@@ -213,7 +214,7 @@ export default function HomePage() {
       setShowCreateModal(false);
       resetCreateForm();
       showToast('Комната создана!', 'success');
-      window.location.href = `/user?room_id=${room.id}`;
+      navigate(`/user?room_id=${room.id}`);
     } catch {
       showToast('Ошибка сети', 'error');
     } finally {
@@ -231,15 +232,15 @@ export default function HomePage() {
     setSearchLoading(true);
     try {
       const url = searchSource === 'youtube'
-        ? `/api/player/search/youtube?query=${encodeURIComponent(q)}`
-        : `/api/player/search/soundcloud?query=${encodeURIComponent(q)}`;
+        ? `/api/player/search/youtube?query=${encodeURIComponent(q)}&limit=8`
+        : `/api/player/search/soundcloud?query=${encodeURIComponent(q)}&limit=8`;
 
       const headers = token ? { Authorization: `Bearer ${token}` } : {};
       const res = await fetch(url, { headers });
       if (!res.ok) throw new Error('search');
 
       const data = await res.json();
-      setSearchResults(data.tracks || []);
+      setSearchResults((data.tracks || []).slice(0, 8));
     } catch {
       setSearchResults([]);
       showToast('Ошибка поиска. Сервер недоступен.', 'error');
@@ -266,7 +267,6 @@ export default function HomePage() {
 
   return (
     <>
-      <div id="toast-container" />
       <div className="app-shell">
         <Sidebar activePage={page} onPageChange={setPage} />
 
@@ -309,7 +309,7 @@ export default function HomePage() {
                   {roomsLoading && <SkeletonRoomGrid count={4} style={{ gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px' }} />}
                   {!roomsLoading && !rooms.length && <div style={{ color: 'var(--text-muted)', fontSize: '0.82rem', padding: '20px 0' }}>Комнат пока нет</div>}
                   {!roomsLoading && rooms.slice(0, 8).map((room) => (
-                    <div className="room-card room-sm glass glass-secondary" key={room.id} onClick={() => (window.location.href = `/user?room_id=${room.id}`)} style={{ width: 160 }}>
+                    <div className="room-card room-sm glass glass-secondary" key={room.id} onClick={() => navigate(`/user?room_id=${room.id}`)}>
                       <div className="room-artwork">
                         {room.cover_url ? (
                           <img src={room.cover_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -358,7 +358,7 @@ export default function HomePage() {
                   </div>
                 )}
                 {!roomsLoading && filteredRooms.map((room) => (
-                  <div className="room-card glass glass-secondary" key={room.id} onClick={() => (window.location.href = `/user?room_id=${room.id}`)}>
+                  <div className="room-card glass glass-secondary" key={room.id} onClick={() => navigate(`/user?room_id=${room.id}`)}>
                     <div className="room-artwork">
                       {room.cover_url ? (
                         <img src={room.cover_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -438,7 +438,7 @@ export default function HomePage() {
                   <div className="rooms-grid">
                     {!genreRooms.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-door-closed" /><p>Нет комнат в жанре «{selectedGenre.name}»</p></div>}
                     {genreRooms.map((room) => (
-                      <div className="room-card glass glass-secondary" key={room.id} onClick={() => (window.location.href = `/user?room_id=${room.id}`)}>
+                      <div className="room-card glass glass-secondary" key={room.id} onClick={() => navigate(`/user?room_id=${room.id}`)}>
                         <div className="room-artwork">
                           {room.cover_url ? (
                             <img src={room.cover_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -462,7 +462,6 @@ export default function HomePage() {
             </div>
           )}
 
-          {page === 'profile' && <div key="profile" className="page-section active"><ProfilePage /></div>}
         </main>
       </div>
 

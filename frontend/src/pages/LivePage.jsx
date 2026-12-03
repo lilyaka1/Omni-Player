@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { clearToken, getToken } from '../utils/auth';
 import { createRoomWebSocket } from '../utils/roomWebSocket';
 import { showToast } from '../utils/toast';
+import { notifyTrackAction } from '../utils/trackActions';
 
 function fmtSec(s) {
   const v = Math.max(0, Math.floor(Number(s) || 0));
@@ -55,6 +56,10 @@ export default function LivePage() {
   const wsRef = useRef(null);
   const dragSourceIdRef = useRef(null);
   const lastRoomStateRef = useRef(null);
+  const connectionEstablishedRef = useRef(false);
+  const intentionalCloseRef = useRef(false);
+  const connectionGenerationRef = useRef(0);
+  const pendingMoveToFirstRef = useRef(false);
 
   useEffect(() => {
     // Всегда загружаем комнаты (не требуют авторизации)
@@ -107,6 +112,8 @@ export default function LivePage() {
   useEffect(() => () => {
     const ws = wsRef.current;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      connectionGenerationRef.current += 1;
+      intentionalCloseRef.current = true;
       try { ws.close('live-page-unmount'); } catch {}
     }
   }, []);
@@ -170,6 +177,10 @@ export default function LivePage() {
     });
   }
 
+  function getTrackIdentity(track) {
+    return `${track?.source || 'soundcloud'}:${track?.source_track_id || track?.id || ''}`;
+  }
+
   function isTrackReadyForQueue(track) {
     const status = String(track?.download_status || track?.status || '').toLowerCase();
     const stream = String(track?.stream_url || track?.url || '').trim();
@@ -181,11 +192,11 @@ export default function LivePage() {
   async function addTrackToEnd(track) {
     if (!selectedRoomId) return;
 
-    const trackId = Number(track?.id);
-    const existingIdx = queue.findIndex((item) => Number(item.id) === trackId);
+    const trackKey = getTrackIdentity(track);
+    const existingIdx = queue.findIndex((item) => getTrackIdentity(item) === trackKey);
 
     if (existingIdx >= 0) {
-      showToast('Трек уже в очереди — перемещаю его в конец', '');
+      showToast('Трек уже в очереди — перемещаю его в конец', 'info');
       const nextQueue = [
         ...queue.slice(0, existingIdx),
         ...queue.slice(existingIdx + 1),
@@ -200,8 +211,8 @@ export default function LivePage() {
     }
 
     const payload = buildRoomTrackPayload(track);
-    setAddingTrackId(trackId);
-    showToast('Добавляю трек в очередь…', '');
+    setAddingTrackId(trackKey);
+    showToast('Добавляю трек в очередь…', 'info');
     try {
       const res = await fetch(`/rooms/${selectedRoomId}/tracks`, {
         method: 'POST',
@@ -211,17 +222,20 @@ export default function LivePage() {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        showToast(err.detail || 'Ошибка добавления трека', 'error');
+        if (res.status === 409) notifyTrackAction('queueDuplicate');
+        else if (res.status === 404) notifyTrackAction('roomNotFound');
+        else if (res.status === 403) notifyTrackAction('roomForbidden');
+        else showToast(err.detail || 'Ошибка добавления трека', res.status === 422 ? 'warning' : 'error');
         return;
       }
 
-      showToast('Трек добавлен. Началась загрузка аудио…', '');
+      notifyTrackAction('queueAdded');
       await loadQueue(selectedRoomId);
       if (searchQuery.trim()) {
-        setSearchResults((prev) => prev.filter((item) => Number(item.id) !== trackId));
+        setSearchResults((prev) => prev.filter((item) => getTrackIdentity(item) !== trackKey));
       }
     } catch {
-      showToast('Ошибка сети', 'error');
+      notifyTrackAction('playbackOffline');
     } finally {
       setAddingTrackId(null);
     }
@@ -275,7 +289,7 @@ export default function LivePage() {
   function connectRoom() {
     const roomId = Number(selectedRoomId);
     if (!roomId) {
-      alert('Выберите комнату');
+      showToast('Сначала выберите комнату', 'warning');
       return;
     }
     if (!token) {
@@ -283,8 +297,11 @@ export default function LivePage() {
       return;
     }
 
+    const generation = ++connectionGenerationRef.current;
+    connectionEstablishedRef.current = false;
     const prev = wsRef.current;
     if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+      intentionalCloseRef.current = true;
       try { prev.close(1000, 'reconnect'); } catch {}
     }
 
@@ -292,14 +309,23 @@ export default function LivePage() {
       roomId,
       token,
       onOpen: () => {
+      if (generation !== connectionGenerationRef.current) return;
+      if (connectionEstablishedRef.current) notifyTrackAction('roomReconnected');
+      connectionEstablishedRef.current = true;
+      intentionalCloseRef.current = false;
       setConnected(true);
       setRoomStatus(`Подключены: комната ${roomId}`);
       loadQueue(roomId);
       },
 
       onClose: () => {
+      if (generation !== connectionGenerationRef.current) return;
       setConnected(false);
       setRoomStatus('Отключены');
+      if (connectionEstablishedRef.current && !intentionalCloseRef.current) {
+        notifyTrackAction('roomDisconnected');
+      }
+      intentionalCloseRef.current = false;
       },
 
       onMessage: (payload, msg) => {
@@ -310,7 +336,13 @@ export default function LivePage() {
       }
 
       if (msg.type === 'error') {
-        showToast(payload.message || payload.reason || 'Команда не выполнена', 'error');
+        const reason = String(payload.message || payload.reason || '').toLowerCase();
+        if (reason.includes('track') && reason.includes('not found')) notifyTrackAction('playbackNotFound');
+        else if (reason.includes('not found')) notifyTrackAction('roomNotFound');
+        else if (reason.includes('full')) notifyTrackAction('roomFull');
+        else if (reason.includes('already')) notifyTrackAction('roomAlreadyJoined');
+        else if (reason.includes('permission') || reason.includes('authoriz') || reason.includes('owner') || reason.includes('admin')) notifyTrackAction('roomForbidden');
+        else showToast(payload.message || payload.reason || 'Команда не выполнена', 'error');
       }
 
       if (msg.type === 'chat') {
@@ -323,6 +355,13 @@ export default function LivePage() {
       }
 
       if (msg.type === 'track_changed') {
+        if (
+          payload.changed_by_user_id != null
+          && currentUser?.id != null
+          && Number(payload.changed_by_user_id) !== Number(currentUser.id)
+        ) {
+          notifyTrackAction('roomTrackChanged');
+        }
         if (payload.track || payload.current_track) {
           // started_at — UNIX timestamp от сервера, используем для точной синхронизации
           const track = payload.track || payload.current_track;
@@ -377,6 +416,13 @@ export default function LivePage() {
           // Фоллбэк: HTTP запрос очереди
           loadQueue(selectedRoomId);
         }
+        if (
+          payload.updated_by_user_id != null
+          && currentUser?.id != null
+          && Number(payload.updated_by_user_id) !== Number(currentUser.id)
+        ) {
+          notifyTrackAction('queueUpdatedByOther');
+        }
       }
 
       if (msg.type === 'queue_item_updated') {
@@ -394,6 +440,33 @@ export default function LivePage() {
       if (msg.type === 'queue_reordered' && Array.isArray(payload.queue)) {
         // Обновляем локальную копию очереди из WS payload
         setQueue(payload.queue.map(normalizeTrackMeta));
+        if (
+          payload.updated_by_user_id != null
+          && currentUser?.id != null
+          && Number(payload.updated_by_user_id) !== Number(currentUser.id)
+        ) {
+          notifyTrackAction('queueUpdatedByOther');
+        }
+      }
+
+      if (msg.type === 'command_result' && payload.command === 'reorder_queue') {
+        if (payload.ok && pendingMoveToFirstRef.current) notifyTrackAction('queueMovedFirst');
+        pendingMoveToFirstRef.current = false;
+      }
+
+      if (msg.type === 'command_result' && payload.command === 'playback_control' && payload.ok) {
+        if (payload.action === 'pause') notifyTrackAction('playbackPaused');
+        if (payload.action === 'play') notifyTrackAction('playbackStarted');
+      }
+
+      if (msg.type === 'room_closed') {
+        notifyTrackAction('roomClosed');
+        intentionalCloseRef.current = true;
+        connectionGenerationRef.current += 1;
+        wsRef.current?.close('room-closed');
+        setConnected(false);
+        setRoomStatus('Комната закрыта');
+        setSelectedRoomId('');
       }
 
       if (msg.type === 'thumbnail_updated' && payload.track_id && payload.thumbnail) {
@@ -411,13 +484,31 @@ export default function LivePage() {
   function wsSend(payload) {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      alert('Подключитесь к комнате');
+      notifyTrackAction('roomDisconnected');
       return false;
     }
     return ws.send(payload);
   }
 
   function selectTrack(trackId) {
+    const track = queue.find((item) => Number(item.id) === Number(trackId));
+    if (!track) {
+      notifyTrackAction('playbackNotFound');
+      return;
+    }
+    if (Number(trackId) === Number(nowPlayingId) && broadcastLive) {
+      notifyTrackAction('playbackAlreadyPlaying');
+      return;
+    }
+    const state = String(track.queue_state || track.status || '').toLowerCase();
+    if (['pending', 'generating', 'downloading', 'queued', 'waiting_download', 'processing'].includes(state)) {
+      notifyTrackAction('playbackLoading');
+      return;
+    }
+    if (['failed', 'error', 'unavailable'].includes(state)) {
+      notifyTrackAction('playbackUnavailable');
+      return;
+    }
     const ok = wsSend({ type: 'playback_control', action: 'play', track_id: trackId });
     if (!ok) return;
   }
@@ -425,24 +516,41 @@ export default function LivePage() {
   async function deleteTrack(trackId) {
     if (!selectedRoomId || !token) return;
     try {
-      await fetch(`/rooms/${selectedRoomId}/tracks/${trackId}`, {
+      const response = await fetch(`/rooms/${selectedRoomId}/tracks/${trackId}`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (!response.ok) {
+        if (response.status === 404) notifyTrackAction('roomNotFound');
+        else if (response.status === 403) notifyTrackAction('roomForbidden');
+        else showToast('Не удалось удалить трек из очереди', 'error');
+        return;
+      }
       setQueue((prev) => prev.filter((t) => t.id !== trackId));
+      notifyTrackAction('queueRemoved');
     } catch {
-      // noop
+      notifyTrackAction('playbackOffline');
     }
   }
 
   async function clearQueue() {
     if (!selectedRoomId || !token) return;
+    if (!queue.length) {
+      notifyTrackAction('queueEmpty');
+      return;
+    }
     if (!window.confirm('Удалить все треки из очереди?')) return;
     try {
-      await fetch(`/rooms/${selectedRoomId}/tracks`, {
+      const response = await fetch(`/rooms/${selectedRoomId}/tracks`, {
         method: 'DELETE',
         headers: authHeaders(),
       });
+      if (!response.ok) {
+        if (response.status === 404) notifyTrackAction('roomNotFound');
+        else if (response.status === 403) notifyTrackAction('roomForbidden');
+        else showToast('Не удалось очистить очередь', 'error');
+        return;
+      }
       setQueue([]);
       setNowPlaying(null);
       setNowPlayingId(null);
@@ -450,24 +558,29 @@ export default function LivePage() {
       setStartedAtMs(0);
       setDurationSec(0);
       setStatusText('Статус: не активно');
+      notifyTrackAction('queueCleared');
     } catch {
-      // noop
+      notifyTrackAction('playbackOffline');
     }
   }
 
   function skipNext() {
     if (!queue.length) {
-      alert('Нет треков в очереди');
+      notifyTrackAction('queueEmpty');
       return;
     }
     const currentIdx = queue.findIndex((t) => t.id === nowPlayingId);
     const next = queue[currentIdx + 1] || queue[0];
+    if (next?.id === nowPlayingId) {
+      notifyTrackAction('queueNextAlready');
+      return;
+    }
     if (next) selectTrack(next.id);
   }
 
   async function doPlay() {
     if (!selectedRoomId) {
-      alert('Подключитесь к комнате');
+      notifyTrackAction('roomDisconnected');
       return;
     }
 
@@ -477,7 +590,7 @@ export default function LivePage() {
     }
 
     if (!nowPlayingId) {
-      alert('Добавьте треки в очередь');
+      notifyTrackAction('queueEmpty');
       return;
     }
 
@@ -532,16 +645,22 @@ export default function LivePage() {
   async function doSearch() {
     const q = searchQuery.trim();
     if (!q) return;
+    if (!selectedRoomId) {
+      showToast('Сначала выберите комнату', 'error');
+      return;
+    }
 
     setSearchLoading(true);
     try {
-      const res = await fetch(`/stream/search/soundcloud?query=${encodeURIComponent(q)}&limit=20`, {
+      const res = await fetch(`/rooms/${selectedRoomId}/track-search?q=${encodeURIComponent(q)}&limit=6`, {
         headers: authHeaders(),
       });
       const data = await res.json().catch(() => ({}));
-      setSearchResults(data.tracks || []);
-    } catch {
+      if (!res.ok) throw new Error(data.detail || 'Поиск недоступен');
+      setSearchResults(Array.isArray(data.tracks) ? data.tracks : []);
+    } catch (error) {
       setSearchResults([]);
+      showToast(error.message || 'Не удалось проверить результаты', 'error');
     } finally {
       setSearchLoading(false);
     }
@@ -578,10 +697,12 @@ export default function LivePage() {
     const [moved] = next.splice(srcIdx, 1);
     next.splice(dstIdx, 0, moved);
 
-    wsSend({
+    pendingMoveToFirstRef.current = dstIdx === 0;
+    const sent = wsSend({
       type: 'reorder_queue',
       order: next.map((t) => t.id),
     });
+    if (!sent) pendingMoveToFirstRef.current = false;
   }
 
   function doLogout() {
@@ -607,7 +728,6 @@ export default function LivePage() {
   const isSearchPanelEmpty = searchQuery.trim() ? !searchResults.length : !queue.length;
   return (
     <div className="live-page live-admin-page">
-      <div id="toast-container" />
       <div className="live-admin-shell glass glass-primary">
         <header className="live-admin-header">
           <h1>Omni Player - Admin</h1>
@@ -739,12 +859,19 @@ export default function LivePage() {
             </div>
 
             <div className="live-admin-search glass glass-secondary">
+              <div className="live-admin-search-heading">
+                <h3>Поиск треков для комнаты</h3>
+                <p>Показываются только SoundCloud-треки, для которых сервер подтвердил полный аудиопоток. Это техническая проверка доступности, не проверка лицензии.</p>
+              </div>
               <div className="live-admin-row">
                 <input
                   className="input"
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setSearchResults([]);
+                  }}
                   placeholder="Поиск на SoundCloud..."
                   onKeyDown={(e) => e.key === 'Enter' && doSearch()}
                 />
@@ -764,6 +891,11 @@ export default function LivePage() {
                   const status = isSearchResult ? null : getTrackQueueStatus(t);
                   return (
                     <div className="live-admin-result" key={`${shown.id || shown.title}-${idx}`}>
+                      {shown.thumbnail ? (
+                        <img className="live-admin-result-thumb" src={getImageUrl(shown.thumbnail)} alt="" />
+                      ) : (
+                        <div className="live-admin-result-thumb live-admin-result-placeholder"><i className="fa-solid fa-music" /></div>
+                      )}
                       <div className="meta">
                         <div className="title">{shown.title}</div>
                         <div className="artist">
@@ -777,10 +909,10 @@ export default function LivePage() {
                       </div>
                       <button
                         className="btn"
-                        disabled={addingTrackId === Number(t.id)}
+                        disabled={addingTrackId === getTrackIdentity(t)}
                         onClick={() => addTrackToEnd(t)}
                       >
-                        {addingTrackId === Number(t.id) ? 'Добавляем…' : 'В конец очереди'}
+                        {addingTrackId === getTrackIdentity(t) ? 'Добавляем…' : 'В конец очереди'}
                       </button>
                     </div>
                   );

@@ -65,6 +65,15 @@ class QueueStore {
   }
 
   addTrack(track) {
+    const identity = track?.id == null ? null : String(track.id);
+    const existing = identity === null
+      ? null
+      : this.queue.find((item) => item.id != null && String(item.id) === identity);
+    if (existing) {
+      this._emit('trackduplicate', { track: existing });
+      return existing;
+    }
+
     const newTrack = {
       ...track,
       queueIndex: this.queue.length,
@@ -73,16 +82,28 @@ class QueueStore {
     this.queue = [...this.queue, newTrack];
     this._emit('queuechange', { queue: this.queue });
     this._emit('trackadded', { track: newTrack });
+    return newTrack;
   }
 
   addTracks(tracks) {
-    const newTracks = tracks.map((track, index) => ({
+    const seen = new Set(this.queue
+      .filter((track) => track.id != null)
+      .map((track) => String(track.id)));
+    const uniqueTracks = tracks.filter((track) => {
+      if (track?.id == null) return true;
+      const identity = String(track.id);
+      if (seen.has(identity)) return false;
+      seen.add(identity);
+      return true;
+    });
+    const newTracks = uniqueTracks.map((track, index) => ({
       ...track,
       queueIndex: this.queue.length + index,
       status: track.status ?? track.processing_status ?? (track.playUrl ? 'ready' : 'pending'),
     }));
     this.queue = [...this.queue, ...newTracks];
     this._emit('queuechange', { queue: this.queue });
+    return newTracks;
   }
 
   removeTrack(trackId) {

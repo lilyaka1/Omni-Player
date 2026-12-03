@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 const BANDS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 const PRESETS = {
@@ -16,7 +17,7 @@ function labelFrequency(frequency) {
   return frequency >= 1000 ? `${frequency / 1000}k` : frequency;
 }
 
-export default function Equalizer({ audioRef }) {
+export default function Equalizer({ audioRef, isActive = true }) {
   const [open, setOpen] = useState(false);
   const [preset, setPreset] = useState('flat');
   const [gains, setGains] = useState(PRESETS.flat);
@@ -71,7 +72,7 @@ export default function Equalizer({ audioRef }) {
       <button className="eq-toggle-btn glass-tertiary" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
         <i className="fa-solid fa-sliders" /> EQ
       </button>
-      {open && (
+      {open && isActive && createPortal(
         <div id="eqPanel" className="glass glass-secondary">
           <div className="eq-panel-header">
             <span><i className="fa-solid fa-sliders" /> Эквалайзер</span>
@@ -91,7 +92,8 @@ export default function Equalizer({ audioRef }) {
               </label>
             ))}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );

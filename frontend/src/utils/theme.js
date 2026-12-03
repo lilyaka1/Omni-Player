@@ -1,5 +1,5 @@
 export function initGlobalTheme() {
-  let darkMode = localStorage.getItem('theme') === 'dark';
+  let darkMode = localStorage.getItem('theme') !== 'light';
 
   const applyTheme = () => {
     document.documentElement.classList.toggle('dark', darkMode);

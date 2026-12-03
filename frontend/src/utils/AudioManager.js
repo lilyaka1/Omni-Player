@@ -1,4 +1,3 @@
-import { getImageUrl } from './image';
 /**
  * AudioManager - Singleton для управления воспроизведением
  * Обеспечивает стабильный audio element без remount
@@ -26,7 +25,6 @@ class AudioManager {
     this.audio.volume = this.volume;
 
     this._setupEventListeners();
-    this._setupMediaSession();
 
     AudioManager.instance = this;
   }
@@ -56,13 +54,11 @@ class AudioManager {
     this.audio.addEventListener('play', () => {
       this.isPlaying = true;
       this._emit('play');
-      this._updateMediaSession();
     });
 
     this.audio.addEventListener('pause', () => {
       this.isPlaying = false;
       this._emit('pause');
-      this._updateMediaSession();
     });
 
     this.audio.addEventListener('waiting', () => {
@@ -72,47 +68,6 @@ class AudioManager {
     this.audio.addEventListener('canplay', () => {
       this._emit('canplay');
     });
-  }
-
-  _setupMediaSession() {
-    if (!('mediaSession' in navigator)) return;
-
-    navigator.mediaSession.setActionHandler('play', () => {
-      this.play();
-    });
-
-    navigator.mediaSession.setActionHandler('pause', () => {
-      this.pause();
-    });
-
-    navigator.mediaSession.setActionHandler('previoustrack', () => {
-      this._emit('previoustrack');
-    });
-
-    navigator.mediaSession.setActionHandler('nexttrack', () => {
-      this._emit('nexttrack');
-    });
-
-    navigator.mediaSession.setActionHandler('seekto', (details) => {
-      if (details.seekTime) {
-        this.seek(details.seekTime);
-      }
-    });
-  }
-
-  _updateMediaSession() {
-    if (!('mediaSession' in navigator) || !this.currentTrack) return;
-
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: this.currentTrack.title || 'Unknown Track',
-      artist: this.currentTrack.artist || 'Unknown Artist',
-      album: this.currentTrack.album || '',
-      artwork: this.currentTrack.thumbnail
-        ? [{ src: getImageUrl(this.currentTrack.thumbnail), sizes: '512x512', type: 'image/jpeg' }]
-        : [],
-    });
-
-    navigator.mediaSession.playbackState = this.isPlaying ? 'playing' : 'paused';
   }
 
   loadTrack(track) {
@@ -132,7 +87,6 @@ class AudioManager {
     this.audio.src = track.playUrl;
     this.audio.load();
     this._emit('trackchange', { track });
-    this._updateMediaSession();
   }
 
   async play() {

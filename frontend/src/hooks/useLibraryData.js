@@ -351,10 +351,16 @@ export default function useLibraryData() {
       const data = await response.json();
       showToast('Метаданные обновлены', 'success');
       
-      // Обновляем локальное состояние
-      setLibraryTracks(prev =>
-        prev.map(t => (t.id === trackId ? { ...t, ...data.track } : t))
-      );
+      setLibraryTracks((prev) => prev.map((item) => {
+        if (item?.track?.id === trackId) {
+          return { ...item, track: { ...item.track, ...data.track } };
+        }
+        return item?.id === trackId ? { ...item, ...data.track } : item;
+      }));
+      QueueStore.updateTrack(trackId, {
+        ...data.track,
+        thumbnail: data.track.thumbnail_url,
+      });
       
       return data.track;
     } catch (error) {
@@ -387,7 +393,7 @@ export default function useLibraryData() {
     }
 
     const formData = new FormData();
-    formData.append('cover', file);
+    formData.append('file', file);
 
     try {
       const response = await authFetch(`/api/player/library/${trackId}/cover`, {
@@ -403,10 +409,21 @@ export default function useLibraryData() {
       const data = await response.json();
       showToast('Обложка обновлена', 'success');
       
-      // Обновляем локальное состояние
-      setLibraryTracks(prev =>
-        prev.map(t => (t.id === trackId ? { ...t, cover_url: data.cover_url } : t))
-      );
+      setLibraryTracks((prev) => prev.map((item) => {
+        if (item?.track?.id === trackId) {
+          return {
+            ...item,
+            track: { ...item.track, thumbnail_url: data.cover_url },
+          };
+        }
+        return item?.id === trackId
+          ? { ...item, thumbnail: data.cover_url, thumbnail_url: data.cover_url }
+          : item;
+      }));
+      QueueStore.updateTrack(trackId, {
+        thumbnail: data.cover_url,
+        thumbnail_url: data.cover_url,
+      });
       
       return data.cover_url;
     } catch (error) {
