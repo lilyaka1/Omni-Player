@@ -593,6 +593,17 @@ export default function RoomPage({ roomId: roomIdProp, isActive = true, onEndSes
               <div className="progress-times"><span>{formatTime(position)}</span><span>{formatTime(currentTrack?.duration)}</span></div>
               <div className="progress-bar-wrap"><div className="progress-bar-fill" style={{ width: `${currentTrack?.duration ? Math.min(100, (position / currentTrack.duration) * 100) : 0}%` }} /></div>
             </div>
+            <div className="controls">
+              <button
+                className="ctrl-btn ctrl-btn-lg"
+                disabled={!currentTrack}
+                onClick={() => setIsListening((listening) => !listening)}
+                title={isListening ? 'Отключиться от источника звука' : 'Подключиться к источнику звука'}
+                aria-label={isListening ? 'Отключиться от источника звука' : 'Подключиться к источнику звука'}
+              >
+                <i className={`fa-solid fa-${isListening ? 'pause' : 'play'}`} />
+              </button>
+            </div>
             <div className="volume-row"><i className="fa-solid fa-volume-low" /><input className="volume-slider" type="range" min="0" max="100" defaultValue="80" onChange={(event) => { if (audioRef.current) audioRef.current.volume = Number(event.target.value) / 100; }} /><i className="fa-solid fa-volume-high" /></div>
           </section>
 

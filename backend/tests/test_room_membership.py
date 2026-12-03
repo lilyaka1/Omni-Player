@@ -56,3 +56,97 @@ def test_room_queue_rejects_duplicate_source_track(client, test_room, auth_heade
 
     duplicate = client.post(f"/rooms/{test_room.id}/tracks", json=payload, headers=auth_headers)
     assert duplicate.status_code == 409
+
+
+def test_stream_queue_includes_download_state(client, db_session, test_room_track):
+    test_room_track.queue_state = "waiting_download"
+    db_session.commit()
+
+    response = client.get(f"/stream/queue/{test_room_track.room_id}")
+
+    assert response.status_code == 200
+    assert response.json()["tracks"][0]["queue_state"] == "waiting_download"
+
+
+def test_room_playback_rejects_track_until_download_finishes(
+    client,
+    db_session,
+    test_room,
+    test_room_track,
+    user_token,
+):
+    test_room_track.queue_state = "waiting_download"
+    db_session.commit()
+
+    with client.websocket_connect(
+        f"/ws/rooms/{test_room.id}?token={user_token}"
+    ) as websocket:
+        websocket.send_json({
+            "type": "playback_control",
+            "action": "play",
+            "track_id": test_room_track.id,
+        })
+
+        result = None
+        for _ in range(5):
+            message = websocket.receive_json()
+            if message.get("type") == "error":
+                result = message
+                break
+
+    assert result is not None
+    assert result["data"]["reason"] == "track_not_ready"
+    db_session.refresh(test_room)
+    assert test_room.now_playing_track_id is None
+
+
+def test_ready_room_track_starts_and_streams_audio(
+    client,
+    db_session,
+    test_room,
+    test_room_track,
+    test_track,
+    user_token,
+    tmp_path,
+):
+    from app.database.models import TrackAsset
+
+    audio_file = tmp_path / "room-track.m4a"
+    audio_file.write_bytes(b"room-audio-data")
+    db_session.add(TrackAsset(
+        track_id=test_track.id,
+        source_type="local",
+        local_path=str(audio_file),
+        status="ready",
+    ))
+    test_room_track.queue_state = "ready"
+    db_session.commit()
+
+    with client.websocket_connect(
+        f"/ws/rooms/{test_room.id}?token={user_token}"
+    ) as websocket:
+        websocket.send_json({
+            "type": "playback_control",
+            "action": "play",
+            "track_id": test_room_track.id,
+        })
+
+        result = None
+        for _ in range(8):
+            message = websocket.receive_json()
+            if message.get("type") == "command_result":
+                result = message
+                break
+
+    assert result is not None
+    assert result["data"]["ok"] is True
+    db_session.refresh(test_room)
+    assert test_room.now_playing_track_id == test_room_track.id
+
+    response = client.get(
+        f"/stream/room/{test_room.id}/stream?track={test_room_track.id}",
+        headers={"Range": "bytes=0-4"},
+    )
+    assert response.status_code == 206
+    assert response.headers["content-type"] == "audio/mp4"
+    assert response.content == b"room-"

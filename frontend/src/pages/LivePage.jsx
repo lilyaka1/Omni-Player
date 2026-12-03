@@ -157,10 +157,11 @@ export default function LivePage() {
     const state = queueState || assetStatus;
     const isDownloading = ['waiting_download', 'processing', 'pending', 'generating', 'downloading', 'queued'].includes(state);
     const isFailed = ['failed', 'error'].includes(state);
+    const isReady = ['ready', 'playing', 'played', 'skipped'].includes(state);
 
     return {
-      key: isFailed ? 'failed' : (isDownloading ? 'downloading' : 'ready'),
-      label: isFailed ? 'Ошибка загрузки' : (isDownloading ? 'Скачивается' : 'Готово'),
+      key: isFailed ? 'failed' : (isDownloading || !isReady ? 'downloading' : 'ready'),
+      label: isFailed ? 'Ошибка загрузки' : (isDownloading ? 'Скачивается' : (isReady ? 'Готово' : 'Проверяем доступность')),
     };
   }
 
@@ -338,6 +339,8 @@ export default function LivePage() {
       if (msg.type === 'error') {
         const reason = String(payload.message || payload.reason || '').toLowerCase();
         if (reason.includes('track') && reason.includes('not found')) notifyTrackAction('playbackNotFound');
+        else if (reason.includes('not_ready') || reason.includes('not ready')) notifyTrackAction('playbackLoading');
+        else if (reason.includes('unavailable')) notifyTrackAction('playbackUnavailable');
         else if (reason.includes('not found')) notifyTrackAction('roomNotFound');
         else if (reason.includes('full')) notifyTrackAction('roomFull');
         else if (reason.includes('already')) notifyTrackAction('roomAlreadyJoined');
@@ -507,6 +510,10 @@ export default function LivePage() {
     }
     if (['failed', 'error', 'unavailable'].includes(state)) {
       notifyTrackAction('playbackUnavailable');
+      return;
+    }
+    if (!['ready', 'playing', 'played', 'skipped'].includes(state)) {
+      notifyTrackAction('playbackLoading');
       return;
     }
     const ok = wsSend({ type: 'playback_control', action: 'play', track_id: trackId });

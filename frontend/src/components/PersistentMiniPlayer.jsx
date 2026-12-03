@@ -304,7 +304,7 @@ export default function PersistentMiniPlayer() {
             title={selected.isListening ? 'Отключиться от прослушивания' : 'Подключиться к прослушиванию'}
             aria-label={selected.isListening ? 'Отключиться от прослушивания' : 'Подключиться к прослушиванию'}
           >
-            <i className={`fa-solid fa-${selected.isListening ? 'volume-high' : 'volume-xmark'}`} />
+            <i className={`fa-solid fa-${selected.isListening ? 'pause' : 'play'}`} />
           </button>
         ) : (
           <>

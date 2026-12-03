@@ -263,6 +263,7 @@ def _select_ready_roomtrack(db, room_id: int, after_order=None, after_id=None, l
 
 
 def ensure_track_and_asset(db, room_track: RoomTrack, local_path: str, info: Optional[dict] = None) -> Optional[int]:
+    from app.services.media_types import audio_media_type
     """
     Create/update the Track + TrackAsset(status='ready') 'downloaded' cache record
     for a RoomTrack whose audio was just downloaded to local_path.
@@ -318,7 +319,7 @@ def ensure_track_and_asset(db, room_track: RoomTrack, local_path: str, info: Opt
             track_id=track.id,
             source_type='local',
             local_path=local_path,
-            mime='audio/mpeg',
+            mime=audio_media_type(local_path),
             duration=duration,
             status='ready',
         )
@@ -326,7 +327,7 @@ def ensure_track_and_asset(db, room_track: RoomTrack, local_path: str, info: Opt
     else:
         asset.source_type = 'local'
         asset.local_path = local_path
-        asset.mime = 'audio/mpeg'
+        asset.mime = audio_media_type(local_path)
         asset.duration = duration
         asset.status = 'ready'
 

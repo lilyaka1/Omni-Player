@@ -500,16 +500,29 @@ async def handle_playback_control(websocket: WebSocket, room_id: int, user, data
             room = _db.query(Room).filter(Room.id == room_id).first()
             if not room:
                 return {"ok": False, "reason": "room_not_found"}
-            if track_id:
+            requested_id = room.now_playing_track_id
+            if track_id is not None:
                 try:
                     requested_id = int(track_id)
-                except Exception:
-                    requested_id = None
-                if requested_id and room.now_playing_track_id != requested_id:
+                except (TypeError, ValueError):
+                    return {"ok": False, "reason": "track_not_found"}
+            if requested_id:
+                requested_track = _db.query(RoomTrack).filter(
+                    RoomTrack.id == requested_id,
+                    RoomTrack.room_id == room_id,
+                ).first()
+                if not requested_track:
+                    return {"ok": False, "reason": "track_not_found"}
+                queue_state = str(requested_track.queue_state or "").lower()
+                playable_states = {"ready", "playing", "played", "skipped"}
+                if queue_state not in playable_states:
+                    reason = "track_unavailable" if queue_state in {"failed", "error"} else "track_not_ready"
+                    return {"ok": False, "reason": reason}
+                if room.now_playing_track_id != requested_id:
                     from app.playback.controller import set_now_playing
                     if not set_now_playing(room_id, requested_id):
                         return {"ok": False, "reason": "track_not_found"}
-                    room = _db.query(Room).filter(Room.id == room_id).first()
+            room = _db.query(Room).filter(Room.id == room_id).first()
             from app.playback.controller import start_playback
             started_id = start_playback(room_id)
             if not started_id:

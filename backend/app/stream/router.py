@@ -3,6 +3,7 @@ from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from sqlalchemy.orm import Session
 from app.database.models import Room, RoomTrack
 from app.database.session import get_db
+from app.services.media_types import audio_media_type
 from pathlib import Path
 import os
 
@@ -48,7 +49,7 @@ def _send_file_range(file_path: Path, range_header: str):
             "Content-Range": f"bytes {start}-{end}/{file_size}",
             "Accept-Ranges": "bytes",
             "Content-Length": str(length),
-            "Content-Type": "audio/mpeg",
+            "Content-Type": audio_media_type(file_path),
             "Cache-Control": "no-cache",
         },
     )
@@ -139,7 +140,7 @@ async def stream_endpoint(room_id: int, request: Request, range: str = Header(No
     file_size = file_path.stat().st_size
     return FileResponse(
         str(file_path),
-        media_type="audio/mpeg",
+        media_type=audio_media_type(file_path),
         headers={
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
@@ -200,6 +201,7 @@ async def room_queue(room_id: int, db: Session = Depends(get_db)):
             "source": t.source or "youtube",
             "source_track_id": t.source_track_id or "",
             "genre": t.genre or "",
+            "queue_state": t.queue_state or "waiting_download",
         }
         for t in tracks
     ]
