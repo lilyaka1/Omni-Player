@@ -87,6 +87,34 @@ class TestPlaybackController:
         assert room.now_playing_track_id == test_room_track.id
         assert room.is_playing is True
 
+    def test_replaying_track_requeues_played_tracks_after_it(
+        self, db_session, test_room, test_room_track
+    ):
+        next_track = test_room_track.__class__(
+            room_id=test_room.id,
+            source="soundcloud",
+            source_track_id="sc_previously_played",
+            title="Previously Played",
+            artist="Test Artist",
+            duration=120.0,
+            stream_url="",
+            order=2,
+            added_by_id=test_room.creator_id,
+            queue_state="played",
+        )
+        test_room_track.queue_state = "played"
+        db_session.add(next_track)
+        db_session.commit()
+        db_session.refresh(next_track)
+
+        assert controller.set_now_playing(test_room.id, test_room_track.id) is True
+        assert controller.next_track(test_room.id) == next_track.id
+
+        db_session.refresh(test_room_track)
+        db_session.refresh(next_track)
+        assert test_room_track.queue_state == "played"
+        assert next_track.queue_state == "playing"
+
     def test_next_track_advances_by_queue_order(self, db_session, test_room, test_room_track):
         second = test_room_track.__class__(
             room_id=test_room.id,

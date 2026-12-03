@@ -1,3 +1,6 @@
+from datetime import datetime, timedelta
+
+from app.database.models import PlaybackSession, RoomTrack
 from app.domains.auth.service import AuthService
 from app.domains.rooms.service import RoomService
 
@@ -150,3 +153,60 @@ def test_ready_room_track_starts_and_streams_audio(
     assert response.status_code == 206
     assert response.headers["content-type"] == "audio/mp4"
     assert response.content == b"room-"
+
+
+def test_replaying_current_played_track_requeues_following_tracks(
+    client,
+    db_session,
+    test_room,
+    test_room_track,
+    user_token,
+):
+    next_track = RoomTrack(
+        room_id=test_room.id,
+        source="soundcloud",
+        source_track_id="previously-played",
+        title="Previously Played",
+        artist="Test Artist",
+        duration=120,
+        stream_url="",
+        order=2,
+        added_by_id=test_room.creator_id,
+        queue_state="played",
+    )
+    test_room_track.queue_state = "played"
+    test_room.now_playing_track_id = test_room_track.id
+    test_room.is_playing = False
+    db_session.add(next_track)
+    db_session.add(PlaybackSession(
+        room_id=test_room.id,
+        current_queue_item_id=test_room_track.id,
+        playback_state="played",
+        expected_end_at=datetime.utcnow() - timedelta(seconds=1),
+    ))
+    db_session.commit()
+
+    with client.websocket_connect(
+        f"/ws/rooms/{test_room.id}?token={user_token}"
+    ) as websocket:
+        websocket.send_json({
+            "type": "playback_control",
+            "action": "play",
+            "track_id": test_room_track.id,
+        })
+
+        result = None
+        for _ in range(8):
+            message = websocket.receive_json()
+            if message.get("type") == "command_result":
+                result = message
+                break
+
+    assert result is not None
+    assert result["data"]["ok"] is True
+    db_session.refresh(test_room_track)
+    db_session.refresh(next_track)
+    session = db_session.query(PlaybackSession).filter_by(room_id=test_room.id).first()
+    assert test_room_track.queue_state == "playing"
+    assert next_track.queue_state == "ready"
+    assert session.playback_state == "playing"

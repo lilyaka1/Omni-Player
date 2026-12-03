@@ -518,7 +518,10 @@ async def handle_playback_control(websocket: WebSocket, room_id: int, user, data
                 if queue_state not in playable_states:
                     reason = "track_unavailable" if queue_state in {"failed", "error"} else "track_not_ready"
                     return {"ok": False, "reason": reason}
-                if room.now_playing_track_id != requested_id:
+                if (
+                    room.now_playing_track_id != requested_id
+                    or queue_state in {"played", "skipped"}
+                ):
                     from app.playback.controller import set_now_playing
                     if not set_now_playing(room_id, requested_id):
                         return {"ok": False, "reason": "track_not_found"}

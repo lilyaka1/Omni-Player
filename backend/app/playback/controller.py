@@ -561,12 +561,31 @@ def set_now_playing(room_id: int, track_id: int) -> bool:
             if not room:
                 return False
 
-            track = db.query(RoomTrack).filter(
-                RoomTrack.id == track_id,
-                RoomTrack.room_id == room_id,
-            ).first()
-            if not track:
+            queue_rows = (
+                db.query(RoomTrack)
+                .filter(RoomTrack.room_id == room_id)
+                .order_by(RoomTrack.order.nullsfirst(), RoomTrack.id)
+                .all()
+            )
+            track_index = next(
+                (index for index, row in enumerate(queue_rows) if row.id == track_id),
+                None,
+            )
+            if track_index is None:
                 return False
+            track = queue_rows[track_index]
+            queue_state = str(track.queue_state or "ready").lower()
+            if queue_state not in {"ready", "playing", "played", "skipped"}:
+                return False
+
+            # Replaying an item starts a new forward pass through items that
+            # are already terminal or stale after it; earlier items stay unchanged.
+            if queue_state in {"played", "skipped"}:
+                track.queue_state = "ready"
+            track.queue_state = "playing"
+            for queued_track in queue_rows[track_index + 1:]:
+                if queued_track.queue_state in {"played", "playing"}:
+                    queued_track.queue_state = "ready"
 
             prev_id = room.now_playing_track_id
             room.now_playing_track_id = track_id
@@ -581,11 +600,6 @@ def set_now_playing(room_id: int, track_id: int) -> bool:
                     expected_end = datetime.utcnow() + timedelta(seconds=int(track.duration or 0))
             except Exception:
                 expected_end = None
-
-            try:
-                update_queue_state(track_id, 'playing')
-            except Exception:
-                pass
 
             try:
                 update_playback_session(room_id, 'playing', current_queue_item_id=track_id, expected_end_at=expected_end, force=True)
