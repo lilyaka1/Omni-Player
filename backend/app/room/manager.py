@@ -3,7 +3,7 @@ RoomManager — оркестратор broadcast-потоков для всех 
 
 Архитектура (упрощённая):
    1. При добавлении трека в комнату фоновая таска `prefetch_track_file`
-      скачивает аудио в backend/downloads/{source}_{src_id}.mp3 и пишет
+      скачивает аудио в downloads/{source}_{src_id}.mp3 и пишет
       ЛОКАЛЬНЫЙ путь в RoomTrack.stream_url.
    2. broadcast_loop читает RoomTrack.now_playing → берёт локальный файл →
       запускает ffmpeg → льёт чанки слушателям.
@@ -17,13 +17,13 @@ import time as _t
 from pathlib import Path
 from typing import Dict, Optional
 
+from app.core.config import settings
 from app.room.ffmpeg import stream_ffmpeg, validate_audio_file
 from app.room.queue import advance_track, peek_next_track
 from app.room.room_state import RoomState
 
 # Куда складываем локальные mp3
-_BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-_DOWNLOADS_DIR = _BACKEND_DIR / "downloads"
+_DOWNLOADS_DIR = Path(settings.DOWNLOADS_DIR).resolve()
 _DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 

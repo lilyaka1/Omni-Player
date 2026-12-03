@@ -94,6 +94,25 @@ class TrackService:
             # Обновить stream_url если протух
             if existing.stream_url_expires_at < datetime.utcnow():
                 existing = await self.refresh_stream_url(existing)
+            if source == SourceEnum.DEEZER and (
+                not existing.local_file_path or not Path(existing.local_file_path).is_file()
+            ):
+                dl_result = await self._download_audio(
+                    track_url,
+                    {},
+                    target_downloads_dir=target_downloads_dir,
+                )
+                if not isinstance(dl_result, dict) or not dl_result.get("local_path"):
+                    raise RuntimeError("Deezer DL did not return a local audio file")
+                existing.local_file_path = dl_result["local_path"]
+                existing.media_asset_id = dl_result.get("media_asset_id")
+                existing.canonical_key = dl_result.get("canonical")
+                existing.processing_status = "ready"
+                existing.processing_progress = 100
+                self.db.commit()
+                self.db.refresh(existing)
+                from app.services.ingest_state import complete_success
+                complete_success(existing.id, existing.local_file_path, None, None)
         else:
             # Создать Track из метаданных без скачивания (download worker будет работать в фоне)
             existing = await self.create_track_from_url(
@@ -461,11 +480,7 @@ class TrackService:
                     sha256.update(chunk)
             return {"final_path": str(final_path), "canonical": sha256.hexdigest()}
 
-        try:
-            result = await asyncio.to_thread(_sync_download)
-        except Exception as exc:
-            print(f"Error downloading Deezer track with Deezer DL: {exc}")
-            return None
+        result = await asyncio.to_thread(_sync_download)
 
         existing_asset = self.db.query(MediaAsset).filter(
             MediaAsset.canonical_key == result["canonical"]

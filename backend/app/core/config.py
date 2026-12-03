@@ -1,6 +1,10 @@
+from pathlib import Path
 from typing import Optional
 from pydantic_settings import BaseSettings
 from pydantic import ConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
 
 class Settings(BaseSettings):
     # Application
@@ -39,7 +43,7 @@ class Settings(BaseSettings):
     MAX_QUEUE_SIZE: int = 50
 
     # Storage
-    DOWNLOADS_DIR: str = "./downloads"
+    DOWNLOADS_DIR: str = str(PROJECT_ROOT / "downloads")
     UPLOADS_DIR: str = "./backend/static/uploads"
     AVATARS_SUBDIR: str = "avatars"
     COVERS_SUBDIR: str = "covers"

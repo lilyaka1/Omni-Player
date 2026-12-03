@@ -1,6 +1,7 @@
 FROM mirror.gcr.io/library/python:3.10-slim
 
 WORKDIR /app
+ENV DOWNLOADS_DIR=/app/downloads
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \

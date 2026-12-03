@@ -716,6 +716,8 @@ async def search_tracks(
             tracks = await tracks_service.search_soundcloud(q, limit=limit)
         elif source_normalized == "deezer":
             tracks = await tracks_service.search_deezer(q, limit=limit)
+        elif source_normalized == "spotify":
+            tracks = await tracks_service.search_spotify(q, limit=limit)
         elif source_normalized == "youtube":
             tracks = await tracks_service.search_youtube(q, limit=limit)
         else:

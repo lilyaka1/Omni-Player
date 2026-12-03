@@ -1,6 +1,7 @@
 FROM python:3.10-slim
 
 WORKDIR /app
+ENV DOWNLOADS_DIR=/app/downloads
 
 # Install runtime system deps (keep minimal for fast build)
 RUN apt-get update \

@@ -51,6 +51,9 @@ pip-log.txt
 # VS Code
 .vscode/
 
+# Dependencies
+node_modules/
+
 # Logs
 *.log
 logs/
