@@ -31,7 +31,7 @@ async def _broadcast_queue_update(room_id: int, db: Session):
         from app.websocket.manager import manager as ws_manager
         if ws_manager and room_id in ws_manager.active_connections:
             payload = {
-                "type": "queue_update",
+                "type": "queue_updated",
                 "data": {
                     "queue": queue,
                     "queue_version": getattr(room, 'queue_version', 0),
@@ -335,10 +335,16 @@ async def add_room_track(
                 except Exception:
                     pass
         else:
-            # Legacy/unknown tracks: assume ready to avoid blocking
+            # External tracks are not playable until prefetch has produced and
+            # validated a local asset.  Marking an unknown URL as ready lets a
+            # DRM/preview track become the room's current track and stalls the
+            # whole room before the downloader can report the error.
             try:
                 from app.playback.controller import update_queue_state
-                update_queue_state(track.id, 'ready')
+                update_queue_state(
+                    track.id,
+                    'ready' if track.source in (SourceEnum.LOCAL, "local") else 'waiting_download',
+                )
             except Exception:
                 pass
         db.commit()
@@ -388,6 +394,26 @@ async def add_room_track(
     except Exception as e:
         print(f"⚠️ [router] broadcast_queue_update after add failed: {e}")
 
+    # Начинаем загрузку сразу после добавления, а не только при старте
+    # воспроизведения. Состояние элемента уже waiting_download, поэтому UI
+    # может честно показать прогресс и результат.
+    # The room prefetcher currently supports SoundCloud only. Never send
+    # YouTube/DRM URLs to it: yt-dlp may block for a long time and leave a
+    # broken current item in the room.
+    if track.source_track_id and str(track.source).lower() in ("soundcloud", "sourceenum.soundcloud"):
+        try:
+            from app.room.manager import room_manager
+            from app.room.providers.soundcloud import soundcloud_client
+            asyncio.create_task(room_manager.prefetch_track_file(
+                track.id,
+                track.source,
+                track.source_track_id,
+                __import__("app.database.session", fromlist=["SessionLocal"]).SessionLocal,
+                soundcloud_client,
+            ))
+        except Exception as e:
+            print(f"⚠️ [router] prefetch after add failed: {e}")
+
     return {
         "id": track.id,
         "title": track.title,
@@ -397,6 +423,7 @@ async def add_room_track(
         "genre": track.genre or "",
         "order": track.order,
         "added_by_id": track.added_by_id,
+        "queue_state": getattr(track, "queue_state", "waiting_download"),
     }
 
 
@@ -718,6 +745,9 @@ def get_room(room_id: int, db: Session = Depends(get_db)):
             detail="Room not found"
         )
     
+    from app.websocket.manager import manager
+
+    listener_count = len(manager.active_connections.get(room_id, []))
     room_users = room_service.get_room_users(room_id)
     users = [
         RoomUserResponse(
@@ -738,7 +768,8 @@ def get_room(room_id: int, db: Session = Depends(get_db)):
         owner_id=getattr(room, "creator_id", None),
         is_active=bool(getattr(room, "is_active", True)),
         max_users=getattr(room, "max_users", None) or 50,
-        current_users=len(users),
+        current_users=listener_count,
+        listener_count=listener_count,
         created_at=room.created_at,
         updated_at=room.updated_at,
         users=users,

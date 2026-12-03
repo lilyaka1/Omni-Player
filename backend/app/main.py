@@ -1,6 +1,7 @@
 import os
 import sys
 import logging
+import asyncio
 from pathlib import Path
 from dotenv import load_dotenv
 from contextlib import asynccontextmanager
@@ -22,16 +23,48 @@ backend_dir = Path(__file__).parent.parent
 sys.path.insert(0, str(backend_dir))
 
 static_dir = backend_dir / "static"
-tts_audio_dir = backend_dir / "tts_audio"
 
 static_dir.mkdir(parents=True, exist_ok=True)
-tts_audio_dir.mkdir(parents=True, exist_ok=True)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("🚀 Starting Omni Player API")
+    from app.playback.sync import sync_service
+
+    # Initialize spotDL before the first user search.  Its first client setup
+    # performs network/auth work and otherwise makes the initial search slow.
+    try:
+        from app.domains.tracks.service import _get_spotdl_client
+
+        await asyncio.to_thread(_get_spotdl_client)
+    except Exception:
+        logger.exception("Unable to prewarm Spotify client")
+
+    sync_service.start()
+    # Restore automatic advancement for rooms that already had queued tracks when
+    # the API restarted. Playback must not depend on an admin browser reconnecting.
+    try:
+        from app.database.models import RoomTrack
+        from app.database.session import SessionLocal
+        from app.playback.loop import playback_loop
+
+        db = SessionLocal()
+        try:
+            room_ids = [row[0] for row in db.query(RoomTrack.room_id).distinct().all()]
+        finally:
+            db.close()
+        for room_id in room_ids:
+            playback_loop.register_room(room_id)
+    except Exception:
+        logger.exception("Unable to restore room playback loops")
     yield
+    sync_service.stop()
+    try:
+        from app.playback.loop import playback_loop
+        playback_loop.shutdown()
+    except Exception:
+        logger.exception("Unable to stop room playback loops")
     logger.info("🛑 Shutting down Omni Player API")
 
 
@@ -52,7 +85,6 @@ app.add_middleware(
 
 # Static
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-app.mount("/tts", StaticFiles(directory=str(tts_audio_dir)), name="tts")
 
 
 # -----------------------------
@@ -79,11 +111,11 @@ _register("Rooms", "app.domains.rooms.router")
 _register("Tracks", "app.domains.tracks.router")
 _register("Player", "app.player.routes")
 _register("Profiles", "app.domains.profiles.router")
-_register("Voice", "app.voice_inserts.router")
 _register("WebSocket", "app.websocket.router")
 
 # 🔥 ВАЖНО — ЭТО ДОЛЖНО БЫТЬ
 _register("Stream", "app.stream.router")
+_register("Media", "app.media.image_proxy")
 
 
 # -----------------------------

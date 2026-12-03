@@ -1,6 +1,7 @@
 FROM mirror.gcr.io/library/python:3.10-slim
 
 WORKDIR /app
+ENV DOWNLOADS_DIR=/app/downloads
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,16 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install piper-tts binary
-RUN curl -L -o /usr/local/bin/piper https://github.com/rhasspy/piper/releases/download/2023.11.14-1/piper_linux_amd64.tar.gz \
-    && tar -xzf /usr/local/bin/piper -C /usr/local/bin/ --strip-components=1 piper \
-    && chmod +x /usr/local/bin/piper \
-    && rm -f /usr/local/bin/piper.tar.gz 2>/dev/null || true
-
 # Copy requirements and install Python dependencies
 COPY requirements.txt ./
 ENV PIP_DEFAULT_TIMEOUT=120
 RUN pip install --no-cache-dir --retries 10 --default-timeout 120 -r requirements.txt
+RUN pip install --no-cache-dir --retries 10 --default-timeout 120 --no-deps spotdl==4.5.2
 
 # Copy application
 COPY . .

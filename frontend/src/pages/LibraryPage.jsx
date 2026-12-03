@@ -1,3 +1,4 @@
+import { getImageUrl } from '../utils/image';
 import { useEffect, useMemo, useState } from 'react';
 import { clearToken, getToken } from '../utils/auth';
 import { formatTime } from '../utils/format';
@@ -34,6 +35,7 @@ import useSearch from '../hooks/useSearch';
     thumbnail: t.thumbnail || t.thumbnail_url || null,
     source,
     sourcePageUrl,
+    availability: t.availability || null,
     canRedownload: Boolean(sourcePageUrl) && !String(sourcePageUrl).startsWith('local-upload://'),
     localFilePath: t.local_file_path || null,
     playable,
@@ -66,6 +68,8 @@ export default function LibraryPage() {
     searchSource,
     setSearchSource,
     searchResults,
+    providerResults,
+    searchErrors,
     searchLoading,
     doSearch,
   } = useSearch();
@@ -432,7 +436,7 @@ export default function LibraryPage() {
 
   // --- Поиск ---
   async function handleAddTrackFromSearch(result) {
-    const pageUrl = result.page_url || result.track_page_url || '';
+    const pageUrl = result.permalink_url || result.page_url || result.track_page_url || '';
     console.log('[handleAddTrackFromSearch] result:', result, 'pageUrl:', pageUrl);
     if (!pageUrl) {
       showToast('Не удалось получить URL трека', 'error');
@@ -450,7 +454,11 @@ export default function LibraryPage() {
   }
 
   async function handleAddSearchToQueue(result) {
-    const pageUrl = result.page_url || result.track_page_url || '';
+    const pageUrl = result.provider === 'deezer'
+      ? (result.permalink_url || '')
+      : (result.provider === 'spotify'
+        ? result.permalink_url
+        : (result.permalink_url || result.page_url || result.track_page_url || ''));
     console.log('[handleAddSearchToQueue] result:', result, 'pageUrl:', pageUrl);
     if (!pageUrl) {
       showToast('Не удалось получить URL трека', 'error');
@@ -476,6 +484,16 @@ export default function LibraryPage() {
       console.error('handleAddSearchToQueue error:', error);
       showToast(`Ошибка: ${error.message || 'Не удалось добавить трек в очередь'}`, 'error');
     }
+  }
+
+  function openOriginal(result) {
+    const url = result.permalink_url || result.page_url || result.track_page_url;
+    if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    else showToast('У источника нет оригинальной ссылки', 'error');
+  }
+
+  function playSearchResult(result) {
+    handleAddSearchToQueue(result);
   }
 
   // --- Загрузка файлов ---
@@ -648,53 +666,67 @@ export default function LibraryPage() {
           {/* Поиск */}
           <div className="search-section glass glass-secondary">
             <div className="search-bar-row">
-              <input className="input" type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch()} placeholder="Поиск YouTube / SoundCloud..." />
+              <input className="input" type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch()} placeholder="Поиск Deezer / Spotify / YouTube / SoundCloud..." />
               <button className="btn btn-accent" onClick={doSearch}><i className="fa-solid fa-magnifying-glass" /> Найти</button>
-            </div>
-            <div className="search-tabs">
-              <button className={`search-tab glass-tertiary ${searchSource === 'youtube' ? 'active' : ''}`} onClick={() => setSearchSource('youtube')}><i className="fa-brands fa-youtube" /> YouTube</button>
-              <button className={`search-tab glass-tertiary ${searchSource === 'soundcloud' ? 'active' : ''}`} onClick={() => setSearchSource('soundcloud')}><i className="fa-brands fa-soundcloud" /> SoundCloud</button>
             </div>
             <div className="search-results" id="searchResults">
               {searchLoading && <div style={{ gridColumn: '1/-1', display: 'flex', justifyContent: 'center', padding: 30 }}><div className="spinner" style={{ width: 28, height: 28, borderWidth: 2 }} /></div>}
-              {!searchLoading && !searchResults.length && <div className="empty-state" style={{ gridColumn: '1/-1' }}><i className="fa-solid fa-music" /><p>Ничего не найдено</p></div>}
-              {!searchLoading && searchResults.map((t, index) => {
-                const pageUrl = t.page_url || t.track_page_url || '';
-                const avail = (t.availability || 'UNKNOWN').toUpperCase();
-                const isAllowed = t.source !== 'soundcloud' || avail === 'FULL' || avail === 'UNKNOWN';
-                const reasonMap = {
-                  'PREVIEW_ONLY': 'SoundCloud preview only',
-                  'RESTRICTED': 'Requires SoundCloud Go+',
-                  'UNKNOWN': 'Track unavailable',
-                };
-                const reason = isAllowed ? '' : (reasonMap[avail] || 'Track unavailable');
-                return (
-                  <div key={`${t.title}-${index}`} className="search-result-card glass glass-secondary">
+              {!searchLoading && (
+                <>
+                  <div className="search-provider-section">
+                    <h3>Deezer + Spotify + YouTube</h3>
+                    {searchErrors.spotify && <p className="text-muted">Spotify временно недоступен</p>}
+                    {(!providerResults.deezer.length && !providerResults.spotify.length && !providerResults.youtube.length) && <div className="empty-state"><p>В верхней секции ничего не найдено</p></div>}
+                    {[...providerResults.deezer, ...providerResults.spotify, ...providerResults.youtube].map((t) => {
+                      const playable = t.provider === 'deezer' || (t.availability !== 'RESTRICTED'
+                        && t.availability !== 'METADATA_ONLY'
+                        && t.availability !== 'PREVIEW_ONLY');
+                      return (
+                      <div key={`${t.provider}-${t.id}`} className="search-result-card glass glass-secondary">
+                        <div className="search-result-thumb">{t.thumbnail ? <img src={getImageUrl(t.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}</div>
+                        <div className="search-result-info">
+                          <div className="search-result-title">{t.title}</div>
+                          <div className="search-result-sub">{t.artist || 'Unknown'} · {t.duration ? formatTime(t.duration) : '—'} · {t.provider}</div>
+                          <div className="search-result-actions">
+                            <button className="search-result-add" onClick={() => playSearchResult(t)} disabled={!playable} title={!playable ? 'Трек недоступен' : (t.provider === 'deezer' ? 'Скачать через Deezer DL и добавить в очередь' : 'Добавить в очередь')}><i className="fa-solid fa-play" /> Играть</button>
+                            <button className="search-result-add" onClick={() => handleAddTrackFromSearch(t)} disabled={!playable} title={t.provider === 'deezer' ? 'Скачать через Deezer DL в медиатеку' : 'Добавить в библиотеку'}><i className="fa-solid fa-bookmark" /> В библиотеку</button>
+                            <button className="search-result-add" onClick={() => handleAddSearchToQueue(t)} disabled={!playable}><i className="fa-solid fa-plus" /> В очередь</button>
+                            <button className="search-result-add" onClick={() => openOriginal(t)}><i className="fa-solid fa-arrow-up-right-from-square" /> Оригинал</button>
+                          </div>
+                        </div>
+                      </div>);
+                    })}
+                  </div>
+                  <div className="search-provider-section search-provider-section-soundcloud">
+                    <h3>SoundCloud</h3>
+                    {!providerResults.soundcloud.length && <div className="empty-state"><p>SoundCloud: ничего не найдено</p></div>}
+                    {providerResults.soundcloud.map((t) => {
+                      const drmRestricted = String(t.availability || '').toUpperCase() === 'RESTRICTED';
+                      return (
+                  <div key={`${t.provider}-${t.id}`} className="search-result-card glass glass-secondary">
                     <div className="search-result-thumb">
-                      {t.thumbnail ? <img src={t.thumbnail} alt="" loading="lazy" /> : <i className="fa-solid fa-music" style={{ fontSize: '2rem', color: 'var(--accent)', opacity: 0.4 }} />}
+                      {t.thumbnail ? <img src={getImageUrl(t.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" style={{ fontSize: '2rem', color: 'var(--accent)', opacity: 0.4 }} />}
                     </div>
                     <div className="search-result-info">
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                         <div className="search-result-title">{t.title}</div>
-                        {t.source === 'soundcloud' && t.availability && t.availability !== 'FULL' && (
-                          <span className={`badge glass-flat availability-${String(t.availability).toLowerCase()}`} title={reason}>
-                            {t.availability === 'PREVIEW_ONLY' ? 'Preview only' : (t.availability === 'RESTRICTED' ? 'Restricted' : 'Unknown')}
-                          </span>
-                        )}
                       </div>
                       <div className="search-result-sub">{t.duration ? formatTime(t.duration) : '—'}</div>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <button className="search-result-add" onClick={() => handleAddTrackFromSearch(t)} disabled={!isAllowed} title={!isAllowed ? reason : 'Добавить в библиотеку'}>
+                        <button className="search-result-add" onClick={() => handleAddTrackFromSearch(t)} disabled={drmRestricted} title={drmRestricted ? 'Источник сообщил о защите' : 'Добавить в библиотеку'}>
                           <i className="fa-solid fa-bookmark" /> В библиотеку
                         </button>
-                        <button className="search-result-add" onClick={() => handleAddSearchToQueue(t)} disabled={!isAllowed} style={{ background: 'var(--accent)', color: '#fff' }} title={!isAllowed ? reason : 'Добавить в очередь'}>
+                        <button className="search-result-add" onClick={() => playSearchResult(t)} disabled={drmRestricted} style={{ background: 'var(--accent)', color: '#fff' }}>
                           <i className="fa-solid fa-plus" /> В очередь
                         </button>
+                        <button className="search-result-add" onClick={() => openOriginal(t)}><i className="fa-solid fa-arrow-up-right-from-square" /> Оригинал</button>
                       </div>
                     </div>
+                  </div>);
+                    })}
                   </div>
-                );
-              })}
+                </>
+              )}
             </div>
           </div>
 
@@ -725,7 +757,7 @@ export default function LibraryPage() {
                 {libraryTracks.map((track) => (
                   <div className={`track-item player-queue-item ${currentTrack?.id === track.id ? 'active' : ''}`} key={track.id}>
                     <div className="track-thumb">
-                      {track.thumbnail ? <img src={track.thumbnail} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
+                      {track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
                     </div>
                     <div className="track-item-body">
                       <div className="track-item-title">{track.title || 'Без названия'}</div>
@@ -778,7 +810,7 @@ export default function LibraryPage() {
                 {queueTracks.map((track, index) => (
                   <div className={`track-item player-queue-item ${currentTrack?.id === track.id ? 'active' : ''}`} key={track.id}>
                     <div className="track-thumb">
-                      {track.thumbnail ? <img src={track.thumbnail} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
+                      {track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
                     </div>
                     <div className="track-item-body">
                       <div className="track-item-title">{track.title || 'Без названия'}</div>

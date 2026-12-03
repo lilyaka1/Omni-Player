@@ -1,3 +1,4 @@
+import { getImageUrl } from './image';
 /**
  * AudioManager - Singleton для управления воспроизведением
  * Обеспечивает стабильный audio element без remount
@@ -13,6 +14,7 @@ class AudioManager {
     this.listeners = new Map();
     this.currentTrack = null;
     this.isPlaying = false;
+    this._playRequestId = 0;
     this.volume = 0.85;
     this.playbackRate = 1.0;
 
@@ -106,7 +108,7 @@ class AudioManager {
       artist: this.currentTrack.artist || 'Unknown Artist',
       album: this.currentTrack.album || '',
       artwork: this.currentTrack.thumbnail
-        ? [{ src: this.currentTrack.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
+        ? [{ src: getImageUrl(this.currentTrack.thumbnail), sizes: '512x512', type: 'image/jpeg' }]
         : [],
     });
 
@@ -114,6 +116,10 @@ class AudioManager {
   }
 
   loadTrack(track) {
+    // Changing src/load aborts any pending play() promise. Invalidate that
+    // promise first so a fast queue change cannot report a false play error.
+    this._playRequestId += 1;
+    this.audio.pause();
     if (!track || !track.playUrl) {
       this.audio.removeAttribute('src');
       this.audio.load();
@@ -130,17 +136,24 @@ class AudioManager {
   }
 
   async play() {
+    const requestId = ++this._playRequestId;
     try {
       await this.audio.play();
+      if (requestId !== this._playRequestId) return false;
       return true;
     } catch (error) {
-      console.error('Play failed:', error);
-      this._emit('error', { error });
+      // Browser cancellation is expected when another track is loaded or
+      // pause() is called before play() settles.
+      if (error?.name !== 'AbortError' && requestId === this._playRequestId) {
+        console.error('Play failed:', error);
+        this._emit('error', { error });
+      }
       return false;
     }
   }
 
   pause() {
+    this._playRequestId += 1;
     this.audio.pause();
   }
 
