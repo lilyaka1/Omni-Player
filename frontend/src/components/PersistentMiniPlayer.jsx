@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { createPortal } from 'react-dom';
 import { getImageUrl } from '../utils/image';
 import AudioManager from '../utils/AudioManager';
 import QueueStore from '../utils/QueueStore';
@@ -41,6 +42,11 @@ export default function PersistentMiniPlayer() {
   const [volume, setVolume] = useState(AudioManager.getVolume());
   const [shuffle, setShuffle] = useState(QueueStore.isShuffle());
   const [repeatMode, setRepeatMode] = useState(QueueStore.getRepeatMode());
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPosition, setMenuPosition] = useState({ right: 16, bottom: 100 });
+  const menuButtonRef = useRef(null);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [queueTracks, setQueueTracks] = useState(QueueStore.getQueue());
   const [roomState, setRoomState] = useState(getRoomPlaybackState);
   const [activeSource, setActiveSource] = useState(() => (
     getRoomPlaybackState().track && getRoomPlaybackState().isPlaying ? 'room' : 'library'
@@ -67,8 +73,8 @@ export default function PersistentMiniPlayer() {
     const onPause = () => {
       if (AudioManager.playbackSource === 'library') setLibraryIsPlaying(false);
     };
-    const onQueueChange = () => setLibraryTrack(currentLibraryTrack());
-    const onIndexChange = () => setLibraryTrack(currentLibraryTrack());
+    const onQueueChange = () => { setLibraryTrack(currentLibraryTrack()); setQueueTracks(QueueStore.getQueue()); };
+    const onIndexChange = () => { setLibraryTrack(currentLibraryTrack()); setQueueTracks(QueueStore.getQueue()); };
     const onShuffleChange = ({ shuffle: enabled }) => setShuffle(enabled);
     const onRepeatChange = ({ repeatMode: mode }) => setRepeatMode(mode);
 
@@ -242,6 +248,29 @@ export default function PersistentMiniPlayer() {
   const handleVolumeChange = (event) => {
     AudioManager.setVolume(Number(event.target.value));
   };
+  const toggleMenu = () => {
+    if (!menuOpen && menuButtonRef.current) {
+      const rect = menuButtonRef.current.getBoundingClientRect();
+      setMenuPosition({ right: Math.max(12, window.innerWidth - rect.right), bottom: Math.max(90, window.innerHeight - rect.top + 10) });
+    }
+    setMenuOpen((open) => !open);
+  };
+  const playQueueTrack = (track, index) => {
+    if (track?.status && track.status !== 'ready') {
+      notifyTrackAction('playbackLoading');
+      return;
+    }
+    if (!track?.playUrl) {
+      notifyTrackAction('playbackUnavailable');
+      return;
+    }
+    QueueStore.setCurrentIndex(index);
+    AudioManager.loadTrack(track);
+    AudioManager.play().then((started) => {
+      if (!started) notifyTrackAction(navigator.onLine ? 'playbackLoadError' : 'playbackOffline');
+    });
+    setActiveSource('library');
+  };
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return undefined;
@@ -391,7 +420,7 @@ export default function PersistentMiniPlayer() {
         <span>{formatTime(selected?.duration)}</span>
       </div>
       {selected?.source !== 'room' && (
-        <div className="mini-player-extras">
+        <div className="mini-player-extras mini-player-desktop-extras">
           <button
             className={`mini-player-option ${shuffle ? 'active' : ''}`}
             onClick={toggleShuffle}
@@ -426,16 +455,26 @@ export default function PersistentMiniPlayer() {
           </label>
         </div>
       )}
-      {selected?.source === 'room' && (
-        <button
-          className="mini-player-leave"
-          onClick={() => roomState.controls?.leave?.()}
-          title="Выйти из комнаты"
-          aria-label="Выйти из комнаты"
-        >
-          <i className="fa-solid fa-right-from-bracket" />
-        </button>
-      )}
+      <div className="mini-player-menu-wrap">
+        <button ref={menuButtonRef} className="mini-player-button mini-player-menu-trigger" aria-label="Дополнительные действия" aria-expanded={menuOpen} onClick={toggleMenu}><i className="fa-solid fa-ellipsis-vertical" /></button>
+      </div>
+      {menuOpen && createPortal(<div className="mini-player-menu mini-player-menu-portal" style={{ right: menuPosition.right, bottom: menuPosition.bottom }} role="menu">
+          {selected?.source === 'library' && <>
+            <button role="menuitem" onClick={() => setQueueOpen((open) => !open)}><i className="fa-solid fa-list-ul" /> Очередь <span className="mini-player-menu-count">{queueTracks.length}</span></button>
+            {queueOpen && <div className="mini-player-queue">
+              {!queueTracks.length && <div className="mini-player-queue-empty">Очередь пуста</div>}
+              {queueTracks.map((item, index) => <div className={`mini-player-queue-item ${String(item.id) === String(selected.track?.id) ? 'active' : ''}`} key={`${item.id}-${index}`}>
+                <button className="mini-player-queue-track" onClick={() => playQueueTrack(item, index)}><span>{item.title || 'Без названия'}</span><small>{item.artist || 'Неизвестный исполнитель'}</small></button>
+                <button className="mini-player-queue-remove" onClick={() => QueueStore.removeTrack(item.id)} aria-label={`Убрать ${item.title || 'трек'} из очереди`}><i className="fa-solid fa-xmark" /></button>
+              </div>)}
+            </div>}
+            <button role="menuitem" onClick={() => { window.dispatchEvent(new CustomEvent('omni:toggle-lyrics')); setMenuOpen(false); }}><i className="fa-solid fa-microphone-lines" /> Текст песни</button>
+            <button role="menuitem" onClick={() => { toggleShuffle(); setMenuOpen(false); }}><i className="fa-solid fa-shuffle" /> Случайный порядок {shuffle ? '· Вкл.' : '· Выкл.'}</button>
+            <button role="menuitem" onClick={() => { toggleRepeat(); setMenuOpen(false); }}><i className="fa-solid fa-repeat" /> Повтор {repeatMode === 'off' ? 'выкл.' : repeatMode === 'one' ? 'одного трека' : 'очереди'}</button>
+            <label className="mini-player-menu-volume mini-player-mobile-volume"><i className="fa-solid fa-volume-high" /><input type="range" min="0" max="1" step="0.01" value={volume} onChange={handleVolumeChange} aria-label="Громкость" /></label>
+          </>}
+          {selected?.source === 'room' && <><button role="menuitem" onClick={() => { openPlayer(); setMenuOpen(false); }}><i className="fa-solid fa-circle-info" /> Открыть комнату</button><button role="menuitem" onClick={() => { roomState.controls?.leave?.(); setMenuOpen(false); }}><i className="fa-solid fa-right-from-bracket" /> Выйти из комнаты</button></>}
+        </div>, document.body)}
     </section>
   );
 }

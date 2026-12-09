@@ -1,5 +1,5 @@
 import { getImageUrl } from '../utils/image';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { authFetch, getToken } from '../utils/auth';
 import { formatTime } from '../utils/format';
@@ -70,6 +70,8 @@ export default function LibraryPage() {
     searchQuery,
     setSearchQuery,
     searchResults,
+    officialResults,
+    unofficialResults,
     searchErrors,
     searchLoading,
     providerLoading,
@@ -105,14 +107,24 @@ export default function LibraryPage() {
   );
 
   // Вкладки
-  const [activeTab, setActiveTab] = useState('library');
   const [queueTracks, setQueueTracks] = useState(QueueStore.getQueue());
   const [showLyrics, setShowLyrics] = useState(false);
 
   // Модалки
   const [showAddUrlModal, setShowAddUrlModal] = useState(false);
   const [addUrl, setAddUrl] = useState('');
+  const [addMode, setAddMode] = useState('url');
+  const [selectedUploadFiles, setSelectedUploadFiles] = useState([]);
+  const [addMetadata, setAddMetadata] = useState({ title: '', artist: '', album: '' });
+  const [addBusy, setAddBusy] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [searchExpanded, setSearchExpanded] = useState(false);
+  const [playlistsExpanded, setPlaylistsExpanded] = useState(() => {
+    try { return localStorage.getItem('omni-library-playlists-expanded') !== 'false'; } catch { return true; }
+  });
   const [playlists, setPlaylists] = useState([]);
+  const [playlistsLoading, setPlaylistsLoading] = useState(true);
+  const [playlistsError, setPlaylistsError] = useState(false);
   const [playlistTrack, setPlaylistTrack] = useState(null);
   const [playlistToAdd, setPlaylistToAdd] = useState('');
   const [showCreatePlaylist, setShowCreatePlaylist] = useState(false);
@@ -144,22 +156,32 @@ export default function LibraryPage() {
     if (token) loadLibrary();
   }, [token, loadLibrary]);
 
+  // Search after typing pauses so the popup can show its loading state without
+  // issuing a separate network request for every keystroke.
   useEffect(() => {
-    if (!token) return undefined;
-    let cancelled = false;
-    authFetch('/api/player/playlists')
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`Failed to load playlists (${response.status})`);
-        const data = await response.json();
-        if (!cancelled) setPlaylists(data.items || []);
-      })
-      .catch(() => {
-        if (!cancelled) notifyTrackAction('playlistError');
-      });
-    return () => {
-      cancelled = true;
-    };
+    if (!searchExpanded || !searchQuery.trim()) return undefined;
+    const timer = window.setTimeout(() => doSearch(), 350);
+    return () => window.clearTimeout(timer);
+  }, [searchExpanded, searchQuery, doSearch]);
+
+  const loadPlaylists = useCallback(async () => {
+    if (!token) return;
+    setPlaylistsLoading(true);
+    setPlaylistsError(false);
+    try {
+      const response = await authFetch('/api/player/playlists');
+      if (!response.ok) throw new Error(`Failed to load playlists (${response.status})`);
+      const data = await response.json();
+      setPlaylists(Array.isArray(data.items) ? data.items : []);
+    } catch {
+      setPlaylistsError(true);
+      notifyTrackAction('playlistError');
+    } finally {
+      setPlaylistsLoading(false);
+    }
   }, [token]);
+
+  useEffect(() => { loadPlaylists(); }, [loadPlaylists]);
 
   useEffect(() => {
     if (!playlistCoverFile) {
@@ -170,6 +192,25 @@ export default function LibraryPage() {
     setPlaylistCoverPreview(previewUrl);
     return () => URL.revokeObjectURL(previewUrl);
   }, [playlistCoverFile]);
+
+  useEffect(() => {
+    const toggleLyrics = () => setShowLyrics((visible) => !visible);
+    window.addEventListener('omni:toggle-lyrics', toggleLyrics);
+    return () => window.removeEventListener('omni:toggle-lyrics', toggleLyrics);
+  }, []);
+
+  useEffect(() => {
+    if (!showAddUrlModal && !searchExpanded && !playlistTrack && !showCreatePlaylist) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' || addBusy || playlistBusy) return;
+      if (showAddUrlModal) setShowAddUrlModal(false);
+      else if (searchExpanded) setSearchExpanded(false);
+      else if (showCreatePlaylist) setShowCreatePlaylist(false);
+      else if (playlistTrack) setPlaylistTrack(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showAddUrlModal, searchExpanded, playlistTrack, showCreatePlaylist, addBusy, playlistBusy]);
 
   // AudioManager события
   useEffect(() => {
@@ -510,16 +551,6 @@ export default function LibraryPage() {
     notifyTrackAction('queueRemoved');
   }
 
-  function handleClearQueue() {
-    if (!QueueStore.getQueue().length) {
-      notifyTrackAction('queueEmpty');
-      return;
-    }
-    QueueStore.clearQueue();
-    setQueueTracks([]);
-    notifyTrackAction('queueCleared');
-  }
-
   async function handleToggleFavorite(track) {
     const isFavorite = favoriteOverrides[track.id] ?? track.isFavorite;
     try {
@@ -733,7 +764,10 @@ export default function LibraryPage() {
 
   // --- Поиск ---
   async function handleAddTrackFromSearch(result) {
-    const pageUrl = result.permalink_url || result.page_url || result.track_page_url || '';
+    const pageUrl = result.permalink_url || result.page_url || result.track_page_url ||
+      (String(result.provider || '').toLowerCase() === 'deezer' && result.id
+        ? `https://www.deezer.com/track/${result.id}`
+        : '');
     console.log('[handleAddTrackFromSearch] result:', result, 'pageUrl:', pageUrl);
     if (!pageUrl) {
       showToast('Не удалось получить URL трека', 'error');
@@ -752,7 +786,8 @@ export default function LibraryPage() {
 
   async function handleAddSearchToQueue(result) {
     const pageUrl = result.provider === 'deezer'
-      ? (result.permalink_url || '')
+      ? (result.permalink_url || result.page_url || result.track_page_url ||
+        (result.id ? `https://www.deezer.com/track/${result.id}` : ''))
       : (result.provider === 'spotify'
         ? result.permalink_url
         : (result.permalink_url || result.page_url || result.track_page_url || ''));
@@ -802,6 +837,30 @@ export default function LibraryPage() {
     else showToast('У источника нет оригинальной ссылки', 'error');
   }
 
+  function renderSearchResult(track, group) {
+    const provider = String(track.provider || track.source || '').toLowerCase();
+    const availability = String(track.availability || '').toUpperCase();
+    const canImport = provider === 'deezer'
+      ? Boolean(track.page_url || track.track_page_url || track.permalink_url || track.id)
+      : !['RESTRICTED', 'METADATA_ONLY', 'PREVIEW_ONLY'].includes(availability);
+    return (
+      <div key={`inline-${group}-${provider}-${track.id}`} className="library-inline-search-item">
+        <div className="library-inline-search-cover">
+          {track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" /> : <i className="fa-solid fa-music" />}
+        </div>
+        <div className="library-inline-search-info">
+          <strong>{track.title || track.name || 'Без названия'}</strong>
+          <span>{track.artist || track.uploader || 'Unknown'} · {track.duration ? formatTime(track.duration) : '—'}</span>
+        </div>
+        <div className="library-inline-search-actions">
+          <button className="search-result-add" onClick={() => handleAddTrackFromSearch(track)} disabled={!canImport}>В библиотеку</button>
+          <button className="search-result-add" onClick={() => playSearchResult(track)} disabled={!canImport}>Играть</button>
+          <button className="search-result-add" onClick={() => openOriginal(track)}>Оригинал</button>
+        </div>
+      </div>
+    );
+  }
+
   function playSearchResult(result) {
     handleAddSearchToQueue(result);
   }
@@ -818,15 +877,68 @@ export default function LibraryPage() {
     }
   }
 
+  function chooseUploadFiles(files) {
+    const audioFiles = Array.from(files || []).filter((file) => file.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac|aac)$/i.test(file.name));
+    if (!audioFiles.length) return;
+    setSelectedUploadFiles(audioFiles);
+    if (audioFiles.length === 1) setAddMetadata((current) => ({ ...current, title: audioFiles[0].name.replace(/\.[^/.]+$/, '') }));
+  }
+
+  async function submitAddTrack() {
+    if (addBusy) return;
+    setAddBusy(true);
+    try {
+      if (addMode === 'url') {
+        if (!addUrl.trim()) return;
+        const result = await addByUrl(addUrl.trim());
+        await loadLibrary({ force: true });
+        if (result?.track?.id != null && (addMetadata.title || addMetadata.artist || addMetadata.album)) {
+          const currentTrack = rawLibraryTracks.find((item) => String(item?.track?.id ?? item?.id) === String(result.track.id));
+          const existing = currentTrack?.track || currentTrack || result.track || {};
+          await updateTrackMetadata(result.track.id, {
+            title: addMetadata.title.trim() || null,
+            artist: addMetadata.artist.trim() || existing.artist || null,
+            album: addMetadata.album.trim() || existing.album || null,
+          });
+          await loadLibrary();
+        }
+      } else {
+        if (!selectedUploadFiles.length) return;
+        const result = await uploadFilesHook(selectedUploadFiles);
+        if (!result) return;
+        await loadLibrary();
+        if (selectedUploadFiles.length === 1 && result?.tracks?.[0]?.id != null && (addMetadata.title || addMetadata.artist || addMetadata.album)) {
+            const uploaded = result.tracks[0];
+            await updateTrackMetadata(result.tracks[0].id, {
+              title: addMetadata.title.trim() || null,
+            artist: addMetadata.artist.trim() || uploaded.track?.artist || uploaded.artist || null,
+            album: addMetadata.album.trim() || uploaded.track?.album || uploaded.album || null,
+            });
+            await loadLibrary();
+        }
+      }
+      setShowAddUrlModal(false);
+      setAddUrl('');
+      setSelectedUploadFiles([]);
+      setAddMetadata({ title: '', artist: '', album: '' });
+    } catch (error) {
+      showToast(error?.message || 'Не удалось добавить трек', 'error');
+    } finally { setAddBusy(false); }
+  }
+
+  function togglePlaylistsExpanded() {
+    setPlaylistsExpanded((expanded) => {
+      const next = !expanded;
+      try { localStorage.setItem('omni-library-playlists-expanded', String(next)); } catch { /* storage unavailable */ }
+      return next;
+    });
+  }
+
   // --- Модалка добавления по URL ---
   async function addByUrl(url) {
-    try {
-      await addByUrlHook(url);
-      await loadLibrary();
-      return true;
-    } catch {
-      return false;
-    }
+    const result = await addByUrlHook(url);
+    await loadLibrary();
+    return result;
   }
 
   // --- EditTrackModal ---
@@ -909,22 +1021,23 @@ export default function LibraryPage() {
               <h2>Медиатека</h2>
               <p className="text-sm text-muted" style={{ marginTop: 2 }}>Слушайте сохранённые треки как в обычном аудиоплеере</p>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <label className="btn" htmlFor="localFileInput"><i className="fa-solid fa-file-audio" /> Загрузить файл</label>
-              <button className="btn" onClick={() => setShowAddUrlModal(true)}><i className="fa-solid fa-plus" /> Добавить по ссылке</button>
-              <button className="btn" onClick={startPlaylistCreation}>
-                <i className="fa-solid fa-list-ul" /> Создать плейлист
-              </button>
-              <button
-                className={`btn${showLyrics ? ' btn-accent' : ''}`}
-                type="button"
-                aria-expanded={showLyrics}
-                aria-controls="lyrics-panel"
-                onClick={() => setShowLyrics((visible) => !visible)}
-              >
-                <i className="fa-solid fa-microphone-lines" /> Lyrics
-              </button>
+            <div className="library-header-actions">
+              <button className="btn btn-accent" onClick={() => setShowAddUrlModal(true)}><i className="fa-solid fa-plus" /> Добавить трек</button>
+              <form className={`library-search-expand ${searchExpanded ? 'expanded' : ''}`} onSubmit={(event) => { event.preventDefault(); if (searchQuery.trim()) doSearch(); }}>
+                <button className="library-search-trigger" type={searchExpanded ? 'button' : 'submit'} aria-label="Открыть поиск" title="Поиск" onClick={() => { if (!searchExpanded) setSearchExpanded(true); else if (searchQuery.trim()) doSearch(); }}><i className="fa-solid fa-magnifying-glass" /></button>
+                {searchExpanded && <input autoFocus className="library-search-input" type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') setSearchExpanded(false); }} placeholder="Что хотите послушать?" aria-label="Поиск музыки" />}
+              </form>
             </div>
+            {searchExpanded && <section className="library-inline-search-results" aria-live="polite">
+              {searchLoading && <div className="search-results-status"><div className="spinner" />Ищем официальные релизы…</div>}
+              <h3 className="library-search-group-title">Официальные релизы <span>Deezer</span></h3>
+              {!officialResults.length && !searchLoading && <div className="library-inline-search-empty">{searchErrors.deezer ? 'Deezer временно недоступен' : 'Результаты появятся после поиска'}</div>}
+              {officialResults.map((track) => renderSearchResult(track, 'official'))}
+              <h3 className="library-search-group-title">Неофициальные релизы <span>YouTube · SoundCloud</span></h3>
+              {otherProvidersLoading && <div className="search-results-status">Ищем на YouTube и SoundCloud…</div>}
+              {!unofficialResults.length && !otherProvidersLoading && <div className="library-inline-search-empty">{searchErrors.youtube || searchErrors.soundcloud ? 'Источники временно недоступны или совпадений нет' : 'Результаты появятся после поиска'}</div>}
+              {unofficialResults.map((track) => renderSearchResult(track, 'unofficial'))}
+            </section>}
           </div>
 
           {showLyrics && (
@@ -938,61 +1051,10 @@ export default function LibraryPage() {
 
           <input id="localFileInput" type="file" accept="audio/*" multiple style={{ display: 'none' }} onChange={uploadFiles} />
 
-          {/* Поиск */}
-          <div className="search-section glass glass-secondary">
-            <div className="search-bar-row">
-              <input className="input" type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch()} placeholder="Поиск Deezer / Spotify / YouTube / SoundCloud..." />
-              <button className="btn btn-accent" onClick={doSearch}><i className="fa-solid fa-magnifying-glass" /> Найти</button>
-            </div>
-            <div className="search-results search-results-list" id="searchResults">
-              {searchLoading && <div className="search-results-status"><div className="spinner" />Ищем треки…</div>}
-              {!searchLoading && otherProvidersLoading && <div className="search-results-status">Проверяем другие источники…</div>}
-              {!searchLoading && !otherProvidersLoading && searchQuery.trim() && !searchResults.length && (
-                <div className="empty-state"><i className="fa-solid fa-magnifying-glass" /><p>{Object.keys(searchErrors).length ? 'Источники поиска временно недоступны' : 'Ничего не найдено'}</p></div>
-              )}
-              {!searchQuery.trim() && !searchResults.length && <div className="empty-state"><i className="fa-solid fa-music" /><p>Введите название трека или исполнителя</p></div>}
-              {searchResults.map((track) => {
-                const provider = String(track.provider || track.source || '').toLowerCase();
-                const availability = String(track.availability || '').toUpperCase();
-                const playable = provider === 'deezer' || !['RESTRICTED', 'METADATA_ONLY', 'PREVIEW_ONLY'].includes(availability);
-                return (
-                  <div key={`${provider}-${track.id}`} className="search-result-card glass glass-secondary">
-                    <div className="search-result-thumb">
-                      {track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
-                    </div>
-                    <div className="search-result-info">
-                      <div className="search-result-title">{track.title || track.name || 'Без названия'}</div>
-                      <div className="search-result-sub">{track.artist || track.uploader || 'Unknown'} · {track.duration ? formatTime(track.duration) : '—'}</div>
-                      <div className="search-result-actions">
-                        <span className="search-provider-badge">{provider || 'источник'}</span>
-                        <button className="search-result-add" onClick={() => playSearchResult(track)} disabled={!playable} title={!playable ? 'Трек недоступен' : 'Добавить в очередь'}><i className="fa-solid fa-play" /> Играть</button>
-                        <button className="search-result-add" onClick={() => handleAddTrackFromSearch(track)} disabled={!playable} title="Добавить в библиотеку"><i className="fa-solid fa-bookmark" /> В библиотеку</button>
-                        <button className="search-result-add" onClick={() => handleAddSearchToQueue(track)} disabled={!playable}><i className="fa-solid fa-plus" /> В очередь</button>
-                        <button className="search-result-add" onClick={() => openOriginal(track)}><i className="fa-solid fa-arrow-up-right-from-square" /> Оригинал</button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Вкладки Библиотека / Очередь */}
-          <div className="library-tabs">
-            <button className={`library-tab ${activeTab === 'library' ? 'active' : ''}`} onClick={() => setActiveTab('library')}>
-              <i className="fa-solid fa-book" /> Библиотека
-              <span className="badge glass-flat" style={{ marginLeft: 8 }}>{totalCount}</span>
-            </button>
-            <button className={`library-tab ${activeTab === 'queue' ? 'active' : ''}`} onClick={() => setActiveTab('queue')}>
-              <i className="fa-solid fa-list-ul" /> Очередь
-              <span className="badge glass-flat" style={{ marginLeft: 8 }}>{queueTracks.length}</span>
-            </button>
-          </div>
-
-          {activeTab === 'library' && (
+          {(
             <div className="section-panel glass glass-secondary">
               <div className="section-panel-header">
-                <div className="section-panel-title"><i className="fa-solid fa-book" /> Библиотека</div>
+                <div className="section-panel-title"><i className="fa-solid fa-book" /> Мои треки <span className="badge glass-flat">{totalCount}</span></div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button className="btn btn-sm" onClick={() => { QueueStore.clearQueue(); libraryTracks.forEach((t) => QueueStore.addTrack(t)); setQueueTracks(QueueStore.getQueue()); showToast('Все треки добавлены в очередь', 'success'); }}>
                     <i className="fa-solid fa-plus" /> В очередь всё
@@ -1066,52 +1128,25 @@ export default function LibraryPage() {
               </div>
             </div>
           )}
-
-          {activeTab === 'queue' && (
-            <div className="section-panel glass glass-secondary">
+          {(
+            <section className="section-panel glass glass-secondary library-playlists">
               <div className="section-panel-header">
-                <div className="section-panel-title"><i className="fa-solid fa-list-ul" /> Очередь</div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button className="btn btn-sm" onClick={handleClearQueue} disabled={!queueTracks.length}><i className="fa-solid fa-trash" /> Очистить</button>
-                </div>
+                <button className="library-playlists-toggle" aria-expanded={playlistsExpanded} onClick={togglePlaylistsExpanded}>
+                  <i className={`fa-solid fa-chevron-${playlistsExpanded ? 'down' : 'right'}`} />
+                  <span className="section-panel-title"><i className="fa-solid fa-list-ul" /> Мои плейлисты</span>
+                  <span className="badge glass-flat">{playlists.length}</span>
+                </button>
+                <button className="btn btn-sm" onClick={startPlaylistCreation}><i className="fa-solid fa-plus" /> Создать</button>
               </div>
-              <div className="track-list player-queue-list" id="libraryList">
-                {!queueTracks.length && <div className="empty-state"><i className="fa-solid fa-music" /><p>Очередь пуста</p></div>}
-                {queueTracks.map((track, index) => (
-                  <div className={`track-item player-queue-item ${currentTrack?.id === track.id ? 'active' : ''}`} key={track.id}>
-                    <div className="track-thumb">
-                      {track.thumbnail ? <img src={getImageUrl(track.thumbnail)} alt="" loading="lazy" /> : <i className="fa-solid fa-music" />}
-                    </div>
-                    <div className="track-item-body">
-                      <div className="track-item-title">{track.title || 'Без названия'}</div>
-                      <div className="track-item-meta">
-                        {track.artist && (
-                          <span className="track-item-artist" title={track.artist}>{track.artist}</span>
-                        )}
-                        {track.duration ? formatTime(track.duration) : '—'}
-                        <span className={`source-badge glass-flat ${track.source === 'youtube' ? 'source-yt' : (track.source === 'local' ? 'source-local' : (track.source === 'deezer' ? 'source-deezer' : 'source-sc'))}`} style={{ marginLeft: 4 }}>
-                          {track.source === 'youtube' ? 'YT' : (track.source === 'local' ? 'FILE' : (track.source === 'deezer' ? 'DZ' : 'SC'))}
-                        </span>
-                        {track.source === 'soundcloud' && track.availability && track.availability !== 'FULL' && (
-                          <span className={`badge glass-flat availability-${String(track.availability).toLowerCase()}`} style={{ marginLeft: 8 }} title={
-                            track.availability === 'PREVIEW_ONLY' ? 'SoundCloud preview only' : (track.availability === 'RESTRICTED' ? 'Requires SoundCloud Go+' : 'Track unavailable')
-                          }>
-                            {track.availability === 'PREVIEW_ONLY' ? 'Preview only' : (track.availability === 'RESTRICTED' ? 'Restricted' : 'Unknown')}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div className="track-actions">
-                      {(track.playUrl && (!track.availability || track.availability === 'FULL')) && (
-                        <button className="track-act-btn" onClick={() => playTrackByIndex(index)} title={(!track.availability || track.availability === 'FULL') ? 'Слушать' : 'Трек недоступен'}><i className="fa-solid fa-play" /></button>
-                      )}
-                      <button className="track-act-btn del" onClick={() => handleRemoveFromQueue(track.id)} title="Удалить из очереди"><i className="fa-solid fa-xmark" /></button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+              {playlistsExpanded && (playlistsLoading ? <p className="text-sm text-muted"><i className="fa-solid fa-spinner fa-spin" /> Загружаем плейлисты…</p> : playlistsError ? <div className="library-playlist-error"><span>Не удалось загрузить плейлисты</span><button className="btn btn-sm" onClick={loadPlaylists}>Повторить</button></div> : playlists.length ? <div className="library-playlist-list">{playlists.map((playlist) => (
+                <button className="library-playlist-card glass glass-secondary" key={playlist.id} onClick={() => navigate(`/playlists/${playlist.id}`)}>
+                  <i className="fa-solid fa-music" /><span>{playlist.name}</span><small>{playlist.track_count ?? playlist.tracks?.length ?? 0} треков</small>
+                </button>
+              ))}</div> : <p className="text-sm text-muted">Плейлистов пока нет — создайте первый.</p>)}
+            </section>
           )}
+
+
         </main>
       </div>
 
@@ -1128,23 +1163,30 @@ export default function LibraryPage() {
       />
 
       {showAddUrlModal && (
-        <div style={{ display: 'flex', position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.4)', backdropFilter: 'blur(4px)', zIndex: 1000, alignItems: 'center', justifyContent: 'center' }}>
-          <div className="glass glass-primary" style={{ width: '100%', maxWidth: 420, padding: 32, margin: 20 }}>
-            <h3 style={{ marginBottom: 18, fontSize: '1rem', fontWeight: 700 }}>Добавить трек</h3>
-            <input className="input" type="url" value={addUrl} onChange={(e) => setAddUrl(e.target.value)} placeholder="https://www.youtube.com/..." style={{ marginBottom: 14 }} />
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button className="btn btn-accent w-full" onClick={async () => {
-                const ok = await addByUrl(addUrl.trim());
-                if (ok) {
-                  setShowAddUrlModal(false);
-                  setAddUrl('');
-                }
-              }}>Добавить</button>
-              <button className="btn w-full" onClick={() => setShowAddUrlModal(false)}>Отмена</button>
+        <div className="modal-overlay open" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !addBusy) setShowAddUrlModal(false); }}>
+          <div className="glass glass-primary modal library-dialog library-add-dialog" role="dialog" aria-modal="true" aria-labelledby="add-track-title">
+            <header className="library-dialog-heading"><h3 id="add-track-title">Добавить трек</h3><button className="mini-player-button" onClick={() => setShowAddUrlModal(false)} disabled={addBusy} aria-label="Закрыть"><i className="fa-solid fa-xmark" /></button></header>
+            <div className="library-mode-switch" role="tablist" aria-label="Способ добавления">
+              <button className={addMode === 'url' ? 'active' : ''} onClick={() => setAddMode('url')} role="tab" aria-selected={addMode === 'url'}>По ссылке</button>
+              <button className={addMode === 'file' ? 'active' : ''} onClick={() => setAddMode('file')} role="tab" aria-selected={addMode === 'file'}>Свой файл</button>
             </div>
+            {addMode === 'url' ? <input className="input" type="url" value={addUrl} onChange={(e) => setAddUrl(e.target.value)} placeholder="Вставьте ссылку на трек" /> : (
+              <div className={`library-dropzone ${draggingFiles ? 'dragging' : ''}`} onDragOver={(event) => { event.preventDefault(); setDraggingFiles(true); }} onDragLeave={() => setDraggingFiles(false)} onDrop={(event) => { event.preventDefault(); setDraggingFiles(false); chooseUploadFiles(event.dataTransfer.files); }}>
+                <i className="fa-solid fa-cloud-arrow-up" /><strong>{selectedUploadFiles.length ? selectedUploadFiles.map((file) => file.name).join(', ') : 'Перетащите аудиофайл сюда'}</strong><span>MP3, WAV, OGG, M4A, FLAC, AAC · до 100 МБ</span>
+                <label className="btn btn-sm" htmlFor="addTrackFileInput">Выбрать файл</label><input id="addTrackFileInput" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.aac" multiple hidden onChange={(event) => chooseUploadFiles(event.target.files)} />
+              </div>
+            )}
+            <div className="library-metadata-fields"><span className="text-sm text-muted">Метаданные · можно заполнить перед добавлением</span>
+              <input className="input" placeholder="Название" value={addMetadata.title} onChange={(event) => setAddMetadata({ ...addMetadata, title: event.target.value })} />
+              <input className="input" placeholder="Исполнитель" value={addMetadata.artist} onChange={(event) => setAddMetadata({ ...addMetadata, artist: event.target.value })} />
+              <input className="input" placeholder="Альбом" value={addMetadata.album} onChange={(event) => setAddMetadata({ ...addMetadata, album: event.target.value })} />
+            </div>
+            <div className="library-dialog-actions"><button className="btn" onClick={() => setShowAddUrlModal(false)} disabled={addBusy}>Отмена</button><button className="btn btn-accent" onClick={submitAddTrack} disabled={addBusy || (addMode === 'url' ? !addUrl.trim() : !selectedUploadFiles.length)}>{addBusy ? 'Добавляем…' : 'Добавить в медиатеку'}</button></div>
           </div>
         </div>
       )}
+
+
 
       {playlistTrack && !showCreatePlaylist && (
         <div

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { authFetch, getToken, clearToken } from '../utils/auth';
 import { showToast } from '../utils/toast';
 import { escHtml, formatTime } from '../utils/format';
@@ -23,8 +23,9 @@ const GENRES = [
 
 export default function HomePage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const token = getToken();
-  const [page, setPage] = useState('home');
+  const [page, setPage] = useState(() => location.state?.homePage || 'home');
   const [rooms, setRooms] = useState([]);
   const [roomsLoading, setRoomsLoading] = useState(true);
   const [publicPlaylists, setPublicPlaylists] = useState([]);
@@ -51,6 +52,10 @@ export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [searchLoading, setSearchLoading] = useState(false);
+
+  useEffect(() => {
+    if (location.state?.homePage) setPage(location.state.homePage);
+  }, [location.key, location.state]);
 
   const greetingText = useMemo(() => {
     const h = new Date().getHours();

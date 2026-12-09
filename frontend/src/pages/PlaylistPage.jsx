@@ -553,28 +553,37 @@ export default function PlaylistPage() {
         </section>
 
         {isOwner && (
-          <section className="glass glass-secondary" style={{ padding: 18, borderRadius: 14 }}>
+          <section className="glass glass-secondary playlist-library-search">
             <div className="sec-header">
-              <span className="sec-title">Добавить из медиатеки</span>
+              <span className="sec-title"><i className="fa-solid fa-magnifying-glass" /> Найти трек в медиатеке</span>
             </div>
-            <div className="search-bar" style={{ marginBottom: 14 }}>
+            <form className="playlist-library-search-form" onSubmit={(event) => event.preventDefault()}>
               <i className="fa-solid fa-magnifying-glass" />
               <input
                 className="input"
+                type="search"
                 value={librarySearch}
                 onChange={(event) => setLibrarySearch(event.target.value)}
-                placeholder="Поиск трека или исполнителя..."
+                placeholder="Название или исполнитель"
+                aria-label="Поиск трека в медиатеке"
               />
-            </div>
+              {librarySearch && <button className="playlist-library-search-clear" type="button" onClick={() => setLibrarySearch('')} aria-label="Очистить поиск"><i className="fa-solid fa-xmark" /></button>}
+            </form>
             {libraryLoading && <div className="text-sm text-muted">Загружаем медиатеку…</div>}
-            {!libraryLoading && !availableTracks.length && (
+            {!libraryLoading && !libraryTracks.length && (
               <div className="empty-state">
                 <i className="fa-solid fa-music" />
-                <p>{libraryTracks.length ? 'Подходящие треки не найдены' : 'Сначала добавьте треки в медиатеку'}</p>
-                {!libraryTracks.length && <button className="btn" onClick={() => navigate('/player')}>Открыть медиатеку</button>}
+                <p>Сначала добавьте треки в медиатеку</p>
+                <button className="btn" onClick={() => navigate('/player')}>Открыть медиатеку</button>
               </div>
             )}
-            {!libraryLoading && !!availableTracks.length && (
+            {!libraryLoading && !!libraryTracks.length && !librarySearch.trim() && (
+              <p className="playlist-search-hint">Введите название трека или исполнителя, чтобы найти музыку.</p>
+            )}
+            {!libraryLoading && !!librarySearch.trim() && !availableTracks.length && (
+              <div className="empty-state playlist-search-empty"><i className="fa-solid fa-magnifying-glass" /><p>В медиатеке ничего не найдено</p></div>
+            )}
+            {!libraryLoading && !!librarySearch.trim() && !!availableTracks.length && (
               <div className="track-list">
                 {availableTracks.map((track) => (
                   <div className="track-item" key={track.id}>

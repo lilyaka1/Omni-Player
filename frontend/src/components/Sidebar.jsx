@@ -92,6 +92,10 @@ export default function Sidebar({ activePage, onPageChange }) {
       onPageChange(page);
       return;
     }
+    if (['home', 'search', 'rooms', 'playlists'].includes(page)) {
+      navigate('/', { state: { homePage: page } });
+      return;
+    }
     if (window.location.pathname !== href) navigate(href);
   };
 
@@ -101,10 +105,10 @@ export default function Sidebar({ activePage, onPageChange }) {
         <i className={`fa-solid ${sidebarOpen ? 'fa-times' : 'fa-bars'}`} />
       </button>
       <aside className={`sidebar glass glass-primary ${sidebarOpen ? 'open' : ''}`}>
-        <div className="sidebar-logo">
+        <button className="sidebar-logo" type="button" onClick={() => handleNav('home')} aria-label="Omniplayer — на главную">
           <div className="logo-icon"><i className="fa-solid fa-circle-play" /></div>
           <span>Omniplayer</span>
-        </div>
+        </button>
 
         <nav>
           <div className="nav-section-label">Главное</div>

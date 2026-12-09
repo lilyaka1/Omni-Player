@@ -470,6 +470,12 @@ class TrackService:
             with tempfile.TemporaryDirectory(prefix="omniplayer-deezer-") as temp_name:
                 staging = Path(temp_name)
                 config_path = staging / "d-fi.config.json"
+                # GoFi resolves saveLayout relative to its process directory. Use
+                # absolute paths so output is deterministic across releases/builds.
+                output_template = str(
+                    staging / "{ART_NAME}" / "{ALB_TITLE|TITLE}" /
+                    "{TRACK_NUMBER} - {SNG_TITLE}"
+                )
                 config_path.write_text(json.dumps({
                     "saveLayout": {
                         "track": "{ART_NAME}/{ALB_TITLE|TITLE}/{TRACK_NUMBER} - {SNG_TITLE}",
@@ -483,6 +489,7 @@ class TrackService:
                 command = [
                     "d-fi", "--quality", quality, "--url", url,
                     "--headless", "--config-file", str(config_path),
+                    "--output", output_template,
                 ]
                 child_env = os.environ.copy()
                 child_env["DEEZER_ARL"] = arl
@@ -512,7 +519,17 @@ class TrackService:
                     key=lambda path: path.as_posix(),
                 )
                 if not created:
-                    raise RuntimeError("GoFi completed without creating an audio file")
+                    # Preserve both streams: GoFi versions differ in whether
+                    # they report skipped/unavailable tracks on stdout or stderr.
+                    detail = "\n".join(
+                        part.strip() for part in (completed.stderr, completed.stdout) if part and part.strip()
+                    )[-1200:]
+                    detail = detail.replace(arl, "[redacted]")
+                    suffix = f". GoFi output: {detail}" if detail else ". GoFi returned no output"
+                    raise RuntimeError(
+                        f"GoFi completed without creating an audio file{suffix}. "
+                        "Check Deezer ARL, track availability, and requested quality."
+                    )
                 # The current API importer represents one track per request;
                 # collection imports are handled by the collection endpoint.
                 if len(created) > 1:

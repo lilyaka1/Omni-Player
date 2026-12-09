@@ -74,7 +74,7 @@ export default function useLibraryData() {
    * @param {FileList} files - Список файлов для загрузки
    */
   const uploadFiles = useCallback(async (files) => {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0) return null;
 
     // Валидация файлов
     const validFiles = [];
@@ -98,7 +98,7 @@ export default function useLibraryData() {
     }
 
     if (validFiles.length === 0) {
-      return;
+      return null;
     }
 
     // OPTIMISTIC UI: Создаем временные треки со status='uploading'
@@ -163,6 +163,7 @@ export default function useLibraryData() {
           QueueStore.updateTrackStatus(track.id, 'ready');
         });
       }
+      return data;
     } catch (error) {
       console.error('Error uploading files:', error);
       
@@ -173,6 +174,7 @@ export default function useLibraryData() {
       });
       
       showToast(`Ошибка загрузки: ${error.message}`, 'error');
+      return null;
     }
   }, [loadLibrary]);
 

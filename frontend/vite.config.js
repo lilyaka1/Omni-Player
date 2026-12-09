@@ -1,7 +1,9 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-const apiTarget = process.env.VITE_API_TARGET || 'http://backend:8000';
+// Compose supplies `backend:8000`; when running Vite directly on the host,
+// use the backend's published host port instead (docker-compose.yml:3000).
+const apiTarget = process.env.VITE_API_TARGET || 'http://localhost:3000';
 const wsTarget = apiTarget.replace(/^http/, 'ws');
 
 export default defineConfig({

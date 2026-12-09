@@ -2,7 +2,7 @@ import { useState, useCallback, useRef } from 'react';
 import { authFetch } from '../utils/auth';
 import { showToast } from '../utils/toast';
 
-const RESULT_LIMIT = 12;
+const OFFICIAL_LIMIT = 6;
 
 function relevanceScore(track, query) {
   const title = String(track.title || track.name || '').toLowerCase();
@@ -29,7 +29,7 @@ function rankResults(query, tracks) {
       seen.add(key);
       return true;
     })
-    .slice(0, RESULT_LIMIT)
+    .slice(0, OFFICIAL_LIMIT)
     .map(({ track }) => track);
 }
 
@@ -39,7 +39,8 @@ function rankResults(query, tracks) {
  */
 export default function useSearch() {
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState([]);
+  const [officialResults, setOfficialResults] = useState([]);
+  const [unofficialResults, setUnofficialResults] = useState([]);
   const [searchErrors, setSearchErrors] = useState({});
   const [searchLoading, setSearchLoading] = useState(false);
   const [providerLoading, setProviderLoading] = useState({});
@@ -58,9 +59,10 @@ export default function useSearch() {
 
     const requestId = ++requestIdRef.current;
     setSearchLoading(true);
-    setSearchResults([]);
+    setOfficialResults([]);
+    setUnofficialResults([]);
     setSearchErrors({});
-    setProviderLoading({ deezer: true, spotify: true, youtube: true, soundcloud: true });
+    setProviderLoading({ deezer: true, youtube: true, soundcloud: true });
 
     const fetchProvider = async (provider) => {
       const response = await authFetch(
@@ -78,7 +80,7 @@ export default function useSearch() {
       // Deezer is fast and must be visible before slower yt-dlp-based searches.
       const deezerTracks = await fetchProvider('deezer');
       if (requestId !== requestIdRef.current) return;
-      setSearchResults(rankResults(query, deezerTracks));
+      setOfficialResults(rankResults(query, deezerTracks).slice(0, OFFICIAL_LIMIT));
       setProviderLoading(prev => ({ ...prev, deezer: false }));
       setSearchLoading(false);
       if (!deezerTracks.length) {
@@ -93,11 +95,11 @@ export default function useSearch() {
     }
 
     // Do not await slow providers: each section appears as soon as it is ready.
-    ['spotify', 'youtube', 'soundcloud'].forEach(async (provider) => {
+    ['youtube', 'soundcloud'].forEach(async (provider) => {
       try {
         const tracks = await fetchProvider(provider);
         if (requestId !== requestIdRef.current) return;
-        setSearchResults(prev => rankResults(query, [...prev, ...tracks]));
+        setUnofficialResults(prev => rankResults(query, [...prev, ...tracks]));
       } catch (error) {
         if (requestId !== requestIdRef.current) return;
         console.error(`Error searching ${provider}:`, error);
@@ -110,13 +112,25 @@ export default function useSearch() {
     });
   }, [searchQuery]);
 
+  const clearSearchResults = useCallback(() => {
+    requestIdRef.current += 1;
+    setOfficialResults([]);
+    setUnofficialResults([]);
+    setSearchErrors({});
+    setSearchLoading(false);
+    setProviderLoading({});
+  }, []);
+
   return {
     searchQuery,
     setSearchQuery,
-    searchResults,
+    searchResults: [...officialResults, ...unofficialResults],
+    officialResults,
+    unofficialResults,
     searchErrors,
     searchLoading,
     providerLoading,
     doSearch,
+    clearSearchResults,
   };
 }
