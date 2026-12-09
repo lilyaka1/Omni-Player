@@ -448,8 +448,8 @@ export default function ProfilePage() {
                     <div className="track-item-meta">
                       {t.artist || '—'}
                       {t.duration ? ` · ${formatTime(t.duration)}` : ''}
-                      <span className={`source-badge glass-flat ${t.source === 'youtube' ? 'source-yt' : (t.source === 'local' ? 'source-local' : 'source-sc')}`} style={{ marginLeft: 6 }}>
-                        {t.source === 'youtube' ? 'YT' : (t.source === 'local' ? 'FILE' : 'SC')}
+                      <span className={`source-badge glass-flat ${t.source === 'youtube' ? 'source-yt' : (t.source === 'local' ? 'source-local' : (t.source === 'deezer' ? 'source-deezer' : 'source-sc'))}`} style={{ marginLeft: 6 }}>
+                        {t.source === 'youtube' ? 'YT' : (t.source === 'local' ? 'FILE' : (t.source === 'deezer' ? 'DZ' : 'SC'))}
                       </span>
                     </div>
                   </div>

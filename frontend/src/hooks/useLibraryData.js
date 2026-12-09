@@ -33,7 +33,7 @@ export default function useLibraryData() {
   /**
    * Загрузка библиотеки треков с сервера
    */
-  const loadLibrary = useCallback(async () => {
+  const loadLibrary = useCallback(async ({ force = false } = {}) => {
     const currentToken = getToken();
     if (!currentToken) return;
 
@@ -41,7 +41,7 @@ export default function useLibraryData() {
     if (!cached?.loaded) setLoading(true);
     let request;
     try {
-      request = libraryRequests.get(currentToken);
+      request = force ? null : libraryRequests.get(currentToken);
       if (!request) {
         request = (async () => {
           const response = await authFetch('/api/player/library');
@@ -57,10 +57,12 @@ export default function useLibraryData() {
       const tracks = await request;
       libraryCache.set(currentToken, { tracks, loaded: true });
       setLibraryTracks(tracks);
+      return tracks;
     } catch (error) {
       console.error('Error loading library:', error);
       showToast('Ошибка загрузки библиотеки', 'error');
       if (!cached?.loaded) setLibraryTracks([]);
+      return [];
     } finally {
       if (libraryRequests.get(currentToken) === request) libraryRequests.delete(currentToken);
       setLoading(false);
@@ -284,7 +286,7 @@ export default function useLibraryData() {
       showToast('Трек успешно добавлен в библиотеку', 'success');
       
       // Перезагружаем библиотеку для получения реального трека
-      await loadLibrary();
+      await loadLibrary({ force: true });
       
       // Обновляем статус реального трека в QueueStore
       if (data.track) {
@@ -332,7 +334,7 @@ export default function useLibraryData() {
       }
 
       showToast('Трек удален из библиотеки', 'success');
-      await loadLibrary();
+      await loadLibrary({ force: true });
     } catch (error) {
       console.error('Error removing track:', error);
       

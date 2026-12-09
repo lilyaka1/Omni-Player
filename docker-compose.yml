@@ -29,6 +29,7 @@ services:
       - ./backend:/app
       - ./frontend:/app/frontend
       - ./downloads:/app/downloads
+      - ./backend/static/uploads:/app/backend/static/uploads
     depends_on:
       db:
         condition: service_healthy

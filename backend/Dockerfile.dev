@@ -1,3 +1,10 @@
+FROM golang:1.25-bookworm AS gofi-builder
+ARG GOFI_VERSION=v2.3.5
+RUN git clone --depth 1 --branch ${GOFI_VERSION} https://github.com/d-fi/GoFi.git /src/GoFi \
+    && cd /src/GoFi \
+    && mkdir -p /out \
+    && go build -o /out/d-fi ./cmd/d-fi
+
 FROM python:3.10-slim
 
 WORKDIR /app
@@ -15,6 +22,7 @@ COPY requirements.txt ./
 ENV PIP_DEFAULT_TIMEOUT=120
 RUN pip install --no-cache-dir --retries 10 --default-timeout 120 -r requirements.txt
 RUN pip install --no-cache-dir --retries 10 --default-timeout 120 --no-deps spotdl==4.5.2
+COPY --from=gofi-builder /out/d-fi /usr/local/bin/d-fi
 
 # Copy application code (compose mounts ./app for live code during development)
 COPY . .

@@ -22,7 +22,8 @@ import useSearch from '../hooks/useSearch';
   const t = item && item.track ? item.track : item;
   if (!t || typeof t !== 'object') return null;
   // Определяем source: явное поле, из URL, или из наличия stream_url
-  const source = t.source || (t.source_page_url && String(t.source_page_url).includes('soundcloud.com') ? 'soundcloud' : (t.source_page_url && String(t.source_page_url).includes('youtube.com') ? 'youtube' : 'youtube'));
+  const sourceUrl = String(t.source_page_url || t.page_url || '');
+  const source = t.source || (sourceUrl.includes('deezer.com') ? 'deezer' : (sourceUrl.includes('soundcloud.com') ? 'soundcloud' : (sourceUrl.includes('youtube.com') || sourceUrl.includes('youtu.be') ? 'youtube' : 'youtube')));
   const playable = Boolean(t.local_file_path || source === 'local' || t.stream_url);
   const sourcePageUrl = t.source_page_url || t.page_url || null;
   return {
@@ -763,10 +764,21 @@ export default function LibraryPage() {
     try {
       const data = await addByUrlHook(pageUrl);
       console.log('[handleAddSearchToQueue] addByUrlHook returned:', data);
-      await loadLibrary();
-      const newTrack = data?.track;
+      // Fetch the persisted row directly. loadLibrary updates React state
+      // asynchronously, so the current render may still hold the old list.
+      const refreshedLibrary = await loadLibrary({ force: true });
+      const newTrackId = data?.track?.id;
+      // The add-by-URL response contains only metadata. Resolve the saved
+      // library row after reload so local Deezer assets get their play URL.
+      const newTrack = newTrackId == null
+        ? null
+        : refreshedLibrary.find((item) => String(item?.track?.id ?? item?.id) === String(newTrackId));
       if (newTrack) {
         const normalized = normalizeLibraryTrack(newTrack, token);
+        if (!normalized?.playUrl || normalized.status !== 'ready') {
+          showToast('Трек добавлен, но аудиофайл пока недоступен', 'error');
+          return;
+        }
         const alreadyInQueue = QueueStore.getQueue().find((t) => String(t.id) === String(normalized.id));
         if (alreadyInQueue) {
           notifyTrackAction('queueDuplicate');
@@ -1006,8 +1018,8 @@ export default function LibraryPage() {
                           <span className="track-item-artist" title={track.artist}>{track.artist}</span>
                         )}
                         {track.duration ? formatTime(track.duration) : '—'}
-                        <span className={`source-badge glass-flat ${track.source === 'youtube' ? 'source-yt' : (track.source === 'local' ? 'source-local' : 'source-sc')}`} style={{ marginLeft: 4 }}>
-                          {track.source === 'youtube' ? 'YT' : (track.source === 'local' ? 'FILE' : 'SC')}
+                        <span className={`source-badge glass-flat ${track.source === 'youtube' ? 'source-yt' : (track.source === 'local' ? 'source-local' : (track.source === 'deezer' ? 'source-deezer' : 'source-sc'))}`} style={{ marginLeft: 4 }}>
+                          {track.source === 'youtube' ? 'YT' : (track.source === 'local' ? 'FILE' : (track.source === 'deezer' ? 'DZ' : 'SC'))}
                         </span>
                         {track.source === 'soundcloud' && track.availability && track.availability !== 'FULL' && (
                           <span className={`badge glass-flat availability-${String(track.availability).toLowerCase()}`} style={{ marginLeft: 8 }} title={
@@ -1077,8 +1089,8 @@ export default function LibraryPage() {
                           <span className="track-item-artist" title={track.artist}>{track.artist}</span>
                         )}
                         {track.duration ? formatTime(track.duration) : '—'}
-                        <span className={`source-badge glass-flat ${track.source === 'youtube' ? 'source-yt' : (track.source === 'local' ? 'source-local' : 'source-sc')}`} style={{ marginLeft: 4 }}>
-                          {track.source === 'youtube' ? 'YT' : (track.source === 'local' ? 'FILE' : 'SC')}
+                        <span className={`source-badge glass-flat ${track.source === 'youtube' ? 'source-yt' : (track.source === 'local' ? 'source-local' : (track.source === 'deezer' ? 'source-deezer' : 'source-sc'))}`} style={{ marginLeft: 4 }}>
+                          {track.source === 'youtube' ? 'YT' : (track.source === 'local' ? 'FILE' : (track.source === 'deezer' ? 'DZ' : 'SC'))}
                         </span>
                         {track.source === 'soundcloud' && track.availability && track.availability !== 'FULL' && (
                           <span className={`badge glass-flat availability-${String(track.availability).toLowerCase()}`} style={{ marginLeft: 8 }} title={

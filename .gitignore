@@ -113,6 +113,7 @@ downloads/
 *.flac
 *.wav
 *.aac
+backend/static/uploads/
 
 # Jupyter
 .ipynb_checkpoints/
@@ -124,7 +125,7 @@ downloads/
 *.bak
 *.orig
 
-
+# БД
 omni_local.db
 omni_player.db
 backend/omni_local.db

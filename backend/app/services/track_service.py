@@ -6,8 +6,10 @@ import asyncio
 import os
 import threading
 import re
-import shlex
 import subprocess
+import json
+import shutil
+import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import Dict, Optional, List
@@ -104,6 +106,16 @@ class TrackService:
             # Обновить stream_url если протух
             if existing.stream_url_expires_at < datetime.utcnow():
                 existing = await self.refresh_stream_url(existing)
+            if source == SourceEnum.DEEZER and not existing.duration:
+                # Older imported Deezer rows may predate duration metadata.
+                metadata = await self._extract_metadata(track_url)
+                existing.duration = metadata.get("duration") or existing.duration
+                existing.title = existing.title or metadata.get("title")
+                existing.artist = existing.artist or metadata.get("artist")
+                existing.album = existing.album or metadata.get("album")
+                existing.thumbnail_url = existing.thumbnail_url or metadata.get("thumbnail")
+                self.db.commit()
+                self.db.refresh(existing)
             if source == SourceEnum.DEEZER and (
                 not existing.local_file_path or not Path(existing.local_file_path).is_file()
             ):
@@ -440,55 +452,87 @@ class TrackService:
         url: str,
         target_downloads_dir: Optional[str] = None,
     ) -> Optional[Dict]:
-        """Run Deezer DL for a personal-library track and register its file."""
+        """Download a Deezer URL with GoFi, then register its audio asset."""
         downloads_dir = Path(target_downloads_dir or settings.DOWNLOADS_DIR).resolve()
         downloads_dir.mkdir(parents=True, exist_ok=True)
 
         def _sync_download():
-            command_template = settings.DEEZER_DL_COMMAND.strip()
-            if not command_template:
-                raise RuntimeError("DEEZER_DL_COMMAND is not configured")
-            command = shlex.split(command_template)
-            if not command:
-                raise RuntimeError("DEEZER_DL_COMMAND is not configured")
-            has_url_placeholder = any("{url}" in part for part in command)
-            command = [part.replace("{url}", url).replace("{output_dir}", str(downloads_dir)) for part in command]
-            if not has_url_placeholder:
-                command.append(url)
-
-            before = {path.resolve() for path in downloads_dir.rglob("*") if path.is_file()}
-            try:
-                completed = subprocess.run(
-                    command,
-                    cwd=downloads_dir,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=settings.DEEZER_DL_TIMEOUT_SECONDS,
-                    check=False,
-                )
-            except FileNotFoundError as exc:
-                raise RuntimeError("Deezer DL is not installed or is not on PATH") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError("Deezer DL download timed out") from exc
-            if completed.returncode != 0:
-                detail = (completed.stderr or completed.stdout or "unknown error").strip()[-500:]
-                raise RuntimeError(f"Deezer DL failed: {detail}")
+            arl = (settings.DEEZER_ARL or os.getenv("DEEZER_ARL") or "").strip()
+            if not arl:
+                raise RuntimeError("Deezer authorization is missing. Set DEEZER_ARL and restart Omniplayer.")
+            quality = str(settings.DEEZER_QUALITY).strip().lower()
+            if quality not in {"128", "320", "flac"}:
+                raise RuntimeError("DEEZER_QUALITY must be 128, 320, or flac")
 
             audio_extensions = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}
-            created = [
-                path for path in downloads_dir.rglob("*")
-                if path.is_file() and path.resolve() not in before and path.suffix.lower() in audio_extensions
-            ]
-            if not created:
-                raise RuntimeError("Deezer DL completed without creating an audio file")
-            final_path = max(created, key=lambda path: path.stat().st_mtime)
-            sha256 = hashlib.sha256()
-            with final_path.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(8192), b""):
-                    sha256.update(chunk)
-            return {"final_path": str(final_path), "canonical": sha256.hexdigest()}
+            # Isolate each invocation: album/playlist files and covers cannot be
+            # confused with another import, and Omniplayer only sees complete files.
+            with tempfile.TemporaryDirectory(prefix="omniplayer-deezer-") as temp_name:
+                staging = Path(temp_name)
+                config_path = staging / "d-fi.config.json"
+                config_path.write_text(json.dumps({
+                    "saveLayout": {
+                        "track": "{ART_NAME}/{ALB_TITLE|TITLE}/{TRACK_NUMBER} - {SNG_TITLE}",
+                        "album": "{ART_NAME}/{ALB_TITLE|TITLE}/{TRACK_NUMBER} - {SNG_TITLE}",
+                        "artist": "{ART_NAME}/{ALB_TITLE|TITLE}/{TRACK_NUMBER} - {SNG_TITLE}",
+                        "playlist": "{ART_NAME}/{TITLE}/{TRACK_NUMBER} - {SNG_TITLE}",
+                    },
+                    "cover": {"mode": "both", "fileName": "cover.jpg"},
+                    "fallbackQuality": True,
+                }), encoding="utf-8")
+                command = [
+                    "d-fi", "--quality", quality, "--url", url,
+                    "--headless", "--config-file", str(config_path),
+                ]
+                child_env = os.environ.copy()
+                child_env["DEEZER_ARL"] = arl
+                try:
+                    completed = subprocess.run(
+                        command, cwd=staging, env=child_env,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True,
+                        timeout=settings.DEEZER_DL_TIMEOUT_SECONDS, check=False,
+                    )
+                except FileNotFoundError as exc:
+                    raise RuntimeError("GoFi (d-fi) is not installed or is not on PATH") from exc
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("GoFi Deezer download timed out") from exc
+                output = f"{completed.stderr or ''}\n{completed.stdout or ''}".lower()
+                if completed.returncode != 0:
+                    if any(token in output for token in ("invalid arl", "invalid cookie", "unauthorized", "authentication")):
+                        raise RuntimeError("Deezer authorization failed. Check DEEZER_ARL.")
+                    if "quality" in output and any(token in output for token in ("unavailable", "not available", "unsupported")):
+                        raise RuntimeError(f"Requested Deezer quality ({quality}) is unavailable")
+                    detail = (completed.stderr or completed.stdout or "unknown GoFi error").strip()[-500:]
+                    # Do not expose environment values in errors.
+                    raise RuntimeError(f"GoFi Deezer download failed: {detail.replace(arl, '[redacted]')}")
+
+                created = sorted(
+                    (path for path in staging.rglob("*") if path.is_file() and path.suffix.lower() in audio_extensions),
+                    key=lambda path: path.as_posix(),
+                )
+                if not created:
+                    raise RuntimeError("GoFi completed without creating an audio file")
+                # The current API importer represents one track per request;
+                # collection imports are handled by the collection endpoint.
+                if len(created) > 1:
+                    raise RuntimeError(
+                        "This Omniplayer endpoint imports one track at a time; use a track URL instead of an album or playlist URL"
+                    )
+                source_path = created[0]
+                digest = hashlib.sha256()
+                with source_path.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(8192), b""):
+                        digest.update(chunk)
+                canonical = digest.hexdigest()
+                # Content-addressed names prevent overwrites and make repeat
+                # imports reuse the same physical asset.
+                final_path = downloads_dir / f"deezer_{canonical[:20]}{source_path.suffix.lower()}"
+                if not final_path.exists():
+                    temp_dest = final_path.with_suffix(final_path.suffix + ".part")
+                    shutil.copy2(source_path, temp_dest)
+                    os.replace(temp_dest, final_path)
+                return {"final_path": str(final_path), "canonical": canonical}
 
         result = await asyncio.to_thread(_sync_download)
 
@@ -545,6 +589,7 @@ class TrackService:
                     "year": override.year if override and override.year is not None else track.year,
                     "duration": track.duration,
                     "stream_url": track.stream_url,
+                    "source_page_url": track.source_page_url,
                     "thumbnail_url": override.cover_url if override and override.cover_url else track.thumbnail_url,
                     "source": track.source.value if hasattr(track.source, "value") else str(track.source),
                     "local_file_path": track.local_file_path,

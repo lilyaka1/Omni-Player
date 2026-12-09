@@ -65,6 +65,7 @@
 .source-badge { font-size:0.65rem;padding:2px 8px;border-radius:99px;font-weight:600; }
 .source-yt { background:rgba(255,0,0,0.12);color:#ff4444; }
 .source-sc { background:rgba(255,85,0,0.12);color:#ff5500; }
+.source-deezer { background:rgba(168,85,247,0.14);color:#c084fc; }
 .source-local { background:rgba(34,197,94,0.12);color:#22c55e; }
 .search-results { display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px; }
 .search-provider-section { grid-column:1 / -1; display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px; }
