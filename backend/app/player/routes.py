@@ -42,6 +42,7 @@ LRCLIB_NEGATIVE_CACHE_TTL = timedelta(hours=24)
 LRC_TIMESTAMP_PATTERN = re.compile(r"\[\d+:[0-5]?\d(?:[.,]\d{1,3})?\]")
 COVERS_DIR = Path(__file__).resolve().parents[2] / "static" / "uploads" / "covers"
 LRCLIB_API_URL = "https://lrclib.net/api/get"
+LRCLIB_SEARCH_API_URL = "https://lrclib.net/api/search"
 
 
 router = APIRouter(prefix="/api/player", tags=["player"])
@@ -350,6 +351,10 @@ class UpdateTrackMetaRequest(BaseModel):
     year: Optional[int] = Field(default=None, ge=1900, le=2100)
 
 
+class SelectLyricsRequest(BaseModel):
+    lrc: str = Field(..., max_length=MAX_LRC_SIZE)
+
+
 def _ensure_user_owns_track(db: Session, user_id: int, track_id: int) -> Track:
     """Удостовериться, что трек есть в библиотеке пользователя.
     Возвращает Track, иначе бросает 404."""
@@ -468,6 +473,76 @@ async def _fetch_lrclib_lyrics(
     provider_id = result.get("id")
     provider_track_id = str(provider_id) if isinstance(provider_id, (int, str)) else None
     return lrc_content, provider_track_id, bool(result.get("instrumental"))
+
+
+async def _search_lrclib_lyrics(query: str) -> list[dict]:
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            response = await client.get(
+                LRCLIB_SEARCH_API_URL,
+                params={"q": query},
+                headers={
+                    "User-Agent": "Omni-Player/1.0 (https://github.com/lilyaka1/Omni-Player)",
+                },
+            )
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LRCLIB is temporarily unavailable",
+        ) from exc
+
+    if response.status_code == status.HTTP_404_NOT_FOUND:
+        return []
+    if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+        retry_after = response.headers.get("Retry-After")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LRCLIB rate limit reached; try again later",
+            headers={"Retry-After": retry_after} if retry_after else None,
+        )
+    if not response.is_success:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LRCLIB search failed with status {response.status_code}",
+        )
+
+    try:
+        results = response.json()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="LRCLIB returned an invalid response",
+        ) from exc
+    if not isinstance(results, list):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="LRCLIB returned an invalid response",
+        )
+
+    matches = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        lrc_content = result.get("syncedLyrics")
+        if (
+            not isinstance(lrc_content, str)
+            or not lrc_content.strip()
+            or len(lrc_content.encode("utf-8")) > MAX_LRC_SIZE
+            or not LRC_TIMESTAMP_PATTERN.search(lrc_content)
+        ):
+            continue
+        provider_id = result.get("id")
+        matches.append({
+            "id": str(provider_id) if isinstance(provider_id, (int, str)) else None,
+            "trackName": result.get("trackName") or "",
+            "artistName": result.get("artistName") or "",
+            "albumName": result.get("albumName") or "",
+            "duration": result.get("duration"),
+            "syncedLyrics": lrc_content.strip(),
+        })
+        if len(matches) == 10:
+            break
+    return matches
 
 
 @router.patch("/library/{track_id}")
@@ -601,6 +676,48 @@ async def get_track_lyrics(
         "source": cached.provider,
         "instrumental": cached.is_instrumental,
     }
+
+
+@router.get("/library/{track_id}/lyrics/search")
+async def search_track_lyrics(
+    track_id: int,
+    q: str = Query(..., min_length=1, max_length=200),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _ensure_user_owns_track(db, current_user.id, track_id)
+    query = q.strip()
+    if not query:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Search query must not be empty",
+        )
+    return {"results": await _search_lrclib_lyrics(query)}
+
+
+@router.post("/library/{track_id}/lyrics/search/select")
+async def select_track_lyrics(
+    track_id: int,
+    payload: SelectLyricsRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _ensure_user_owns_track(db, current_user.id, track_id)
+    lrc_content = payload.lrc.strip()
+    if (
+        not lrc_content
+        or len(lrc_content.encode("utf-8")) > MAX_LRC_SIZE
+        or not LRC_TIMESTAMP_PATTERN.search(lrc_content)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Selected lyrics must contain timestamped lines and be no larger than 1 MB",
+        )
+
+    override = _get_or_create_track_override(db, current_user.id, track_id)
+    override.lrc_content = lrc_content
+    db.commit()
+    return {"success": True, "lrc": lrc_content, "source": "personal"}
 
 
 @router.put("/library/{track_id}/lyrics")

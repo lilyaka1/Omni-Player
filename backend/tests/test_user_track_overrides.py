@@ -218,3 +218,102 @@ def test_lrc_is_private_with_shared_lrclib_fallback(
     ).one()
     assert override.title == "My lyric title"
     assert override.lrc_content is None
+
+
+def test_lrclib_search_and_selected_result_are_saved(
+    client,
+    db_session,
+    test_user,
+    auth_headers,
+    monkeypatch,
+):
+    track = _add_track_for_users(db_session, test_user)
+    search_url = f"/api/player/library/{track.id}/lyrics/search"
+    lrc_content = "[00:00.00]Found line\n[00:02.00]Next line"
+
+    class FakeResponse:
+        status_code = 200
+        is_success = True
+        headers = {}
+
+        @staticmethod
+        def json():
+            return [
+                {
+                    "id": 456,
+                    "trackName": "Original title",
+                    "artistName": "Original artist",
+                    "albumName": "Original album",
+                    "duration": 180,
+                    "syncedLyrics": lrc_content,
+                },
+                {
+                    "id": 457,
+                    "trackName": "Unsynced result",
+                    "syncedLyrics": None,
+                },
+            ]
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            return None
+
+        async def get(self, url, *, params, headers):
+            assert url == "https://lrclib.net/api/search"
+            assert params == {"q": "Original title"}
+            assert "Omni-Player" in headers["User-Agent"]
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        player_routes.httpx,
+        "AsyncClient",
+        lambda **kwargs: FakeClient(),
+    )
+
+    search_response = client.get(
+        search_url,
+        params={"q": "Original title"},
+        headers=auth_headers,
+    )
+    assert search_response.status_code == 200
+    assert search_response.json()["results"] == [{
+        "id": "456",
+        "trackName": "Original title",
+        "artistName": "Original artist",
+        "albumName": "Original album",
+        "duration": 180,
+        "syncedLyrics": lrc_content,
+    }]
+
+    override = UserTrackOverride(
+        user_id=test_user.id,
+        track_id=track.id,
+        lrc_content="[00:00.00]Previous personal lyrics",
+    )
+    db_session.add(override)
+    db_session.commit()
+    select_response = client.post(
+        f"{search_url}/select",
+        headers=auth_headers,
+        json={"lrc": lrc_content},
+    )
+    assert select_response.status_code == 200
+    assert select_response.json() == {
+        "success": True,
+        "lrc": lrc_content,
+        "source": "personal",
+    }
+
+    db_session.expire_all()
+    selected = db_session.query(UserTrackOverride).filter(
+        UserTrackOverride.user_id == test_user.id,
+        UserTrackOverride.track_id == track.id,
+    ).one()
+    assert selected.lrc_content == lrc_content
+    assert client.get(
+        f"/api/player/library/{track.id}/lyrics",
+        headers=auth_headers,
+    ).json()["lrc"] == lrc_content

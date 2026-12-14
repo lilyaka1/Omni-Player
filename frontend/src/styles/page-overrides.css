@@ -382,6 +382,238 @@
   }
 }
 
+.lyrics-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgb(5 6 16 / 72%);
+  backdrop-filter: blur(8px);
+}
+
+.lyrics-modal {
+  width: min(100%, 520px);
+  max-height: min(720px, 90vh);
+  display: flex;
+  flex-direction: column;
+  padding: 22px;
+  overflow: hidden;
+  border: 1px solid var(--glass-border);
+  border-radius: 20px;
+  background: #f4f4fa;
+  box-shadow: 0 24px 80px rgb(0 0 0 / 45%);
+}
+
+html.dark .lyrics-modal,
+body.dark .lyrics-modal {
+  background: #14141f;
+}
+
+.lyrics-modal-heading,
+.lyrics-modal-footer,
+.lyrics-search-controls,
+.lyrics-search-result {
+  display: flex;
+  align-items: center;
+}
+
+.lyrics-modal-heading {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lyrics-modal-heading h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 1.05rem;
+}
+
+.lyrics-modal-close {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  font-size: 1.35rem;
+}
+
+.lyrics-modal-close:hover {
+  color: var(--text-primary);
+  background: rgb(255 255 255 / 8%);
+}
+
+.lyrics-modal-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 18px 0;
+  padding: 4px;
+  border-radius: 11px;
+  background: rgb(255 255 255 / 6%);
+}
+
+.lyrics-modal-tabs button {
+  min-height: 36px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.lyrics-modal-tabs button.active {
+  color: var(--accent);
+  background: rgb(255 255 255 / 10%);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 20%);
+}
+
+.lyrics-search-form label {
+  display: block;
+  margin-bottom: 7px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.lyrics-search-controls {
+  gap: 8px;
+}
+
+.lyrics-search-controls input {
+  min-width: 0;
+  flex: 1;
+  height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 9px;
+  outline: none;
+  color: var(--text-primary);
+  background: rgb(255 255 255 / 5%);
+}
+
+.lyrics-search-controls input:focus {
+  border-color: var(--accent);
+}
+
+.lyrics-search-results {
+  min-height: 140px;
+  max-height: 340px;
+  margin-top: 12px;
+  overflow-y: auto;
+  scrollbar-color: var(--scroll-thumb) transparent;
+  scrollbar-width: thin;
+}
+
+.lyrics-search-result {
+  width: 100%;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--glass-border);
+  color: var(--text-primary);
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lyrics-search-result:hover:not(:disabled) {
+  background: rgb(255 255 255 / 5%);
+}
+
+.lyrics-search-result:disabled {
+  cursor: wait;
+}
+
+.lyrics-search-result-info {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.lyrics-search-result-info strong,
+.lyrics-search-result-info span,
+.lyrics-search-result-info small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lyrics-search-result-info span,
+.lyrics-search-result-info small {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.lyrics-search-result-info small {
+  opacity: 0.8;
+}
+
+.lyrics-search-result-action {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-size: 0.78rem;
+}
+
+.lyrics-search-empty {
+  margin: 36px 0;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+.lyrics-file-picker {
+  min-height: 210px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  border: 1px dashed var(--glass-border);
+  border-radius: 12px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.lyrics-file-picker > i {
+  color: var(--accent);
+  font-size: 1.5rem;
+}
+
+.lyrics-file-picker strong {
+  color: var(--text-primary);
+}
+
+.lyrics-file-picker span {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.lyrics-modal-error {
+  margin: 10px 0 0;
+  color: #ef806f;
+  font-size: 0.8rem;
+}
+
+.lyrics-modal-footer {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+@media (max-width: 520px) {
+  .lyrics-modal {
+    padding: 18px;
+  }
+
+  .lyrics-search-controls {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
 .live-page { min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px; }
 .live-card { max-width:540px;width:100%;padding:48px 40px;text-align:center; }
 .live-card-tools { display:flex;justify-content:flex-end;margin-bottom:6px; }

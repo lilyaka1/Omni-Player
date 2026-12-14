@@ -14,9 +14,21 @@ export default function Lyrics({ track, currentTime = 0, onSeek, canManage = fal
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [lyricsMode, setLyricsMode] = useState('search');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [modalError, setModalError] = useState('');
 
   useEffect(() => {
     let cancelled = false;
+    setIsAddModalOpen(false);
+    setSearchResults([]);
+    setHasSearched(false);
+    setSearching(false);
+    setModalError('');
     setLyrics(null);
     setLyricsSource(null);
     setInstrumental(false);
@@ -85,12 +97,95 @@ export default function Lyrics({ track, currentTime = 0, onSeek, canManage = fal
     activeLineRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [activeIndex]);
 
+  useEffect(() => {
+    if (!isAddModalOpen) return undefined;
+    function handleKeyDown(event) {
+      if (event.key === 'Escape' && !uploading && !searching) {
+        setIsAddModalOpen(false);
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isAddModalOpen, searching, uploading]);
+
+  function openAddModal() {
+    setLyricsMode('search');
+    setSearchQuery([track?.title, track?.artist].filter(Boolean).join(' '));
+    setSearchResults([]);
+    setHasSearched(false);
+    setModalError('');
+    setIsAddModalOpen(true);
+  }
+
+  async function handleSearch(event) {
+    event.preventDefault();
+    setSearchResults([]);
+    setHasSearched(false);
+    if (!track?.id || !searchQuery.trim()) {
+      setModalError('Введите название песни или исполнителя');
+      return;
+    }
+
+    setModalError('');
+    setSearching(true);
+    try {
+      const response = await authFetch(
+        `/api/player/library/${track.id}/lyrics/search?q=${encodeURIComponent(searchQuery.trim())}`
+      );
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || 'Не удалось найти LRC');
+      }
+      const data = await response.json();
+      setSearchResults(Array.isArray(data.results) ? data.results : []);
+      setHasSearched(true);
+    } catch (searchError) {
+      setModalError(searchError.message || 'Не удалось найти LRC');
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  async function handleSelectSearchResult(result) {
+    if (!track?.id || !result?.syncedLyrics || !canManage) return;
+    setModalError('');
+    setUploading(true);
+    try {
+      const response = await authFetch(
+        `/api/player/library/${track.id}/lyrics/search/select`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            lrc: result.syncedLyrics,
+          }),
+        }
+      );
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || 'Не удалось сохранить выбранный LRC');
+      }
+      const data = await response.json();
+      setLyrics(parseLrc(data.lrc));
+      setLyricsSource(data.source || 'personal');
+      setInstrumental(false);
+      setError('');
+      setIsAddModalOpen(false);
+      showToast('Текст песни сохранён для вашей медиатеки', 'success');
+    } catch (selectError) {
+      setModalError(selectError.message || 'Не удалось сохранить выбранный LRC');
+      showToast(selectError.message || 'Не удалось сохранить выбранный LRC', 'error');
+    } finally {
+      setUploading(false);
+    }
+  }
+
   async function handleUpload(event) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file || !track?.id || !canManage) return;
 
     setError('');
+    setModalError('');
     setUploading(true);
     try {
       if (!file.name.toLowerCase().endsWith('.lrc')) {
@@ -119,9 +214,11 @@ export default function Lyrics({ track, currentTime = 0, onSeek, canManage = fal
       setLyrics(parsed);
       setLyricsSource('personal');
       setInstrumental(false);
+      setIsAddModalOpen(false);
       showToast('LRC сохранён для вашего трека', 'success');
     } catch (uploadError) {
       setError(uploadError.message || 'Не удалось сохранить LRC');
+      setModalError(uploadError.message || 'Не удалось сохранить LRC');
       showToast(uploadError.message || 'Не удалось сохранить LRC', 'error');
     } finally {
       setUploading(false);
@@ -194,15 +291,9 @@ export default function Lyrics({ track, currentTime = 0, onSeek, canManage = fal
                 className="btn btn-sm"
                 type="button"
                 disabled={loading || uploading}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={openAddModal}
               >
-                {uploading
-                  ? 'Сохранение…'
-                  : lyricsSource === 'personal'
-                    ? 'Заменить личный LRC'
-                    : lines.length
-                      ? 'Загрузить личный LRC'
-                      : 'Загрузить LRC'}
+                {uploading ? 'Сохранение…' : 'Добавить LRC'}
               </button>
               {lyricsSource === 'personal' && lines.length > 0 && (
                 <button
@@ -255,6 +346,145 @@ export default function Lyrics({ track, currentTime = 0, onSeek, canManage = fal
         <span>ЛИЧНЫЙ LRC ПЕРЕКРЫВАЕТ ОБЩИЙ ТЕКСТ LRCLIB</span>
         <span>{lines.length ? `${lines.length} строк` : ''}</span>
       </div>
+
+      {isAddModalOpen && (
+        <div
+          className="lyrics-modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !uploading && !searching) {
+              setIsAddModalOpen(false);
+            }
+          }}
+        >
+          <div
+            className="lyrics-modal glass"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lyrics-modal-title"
+          >
+            <div className="lyrics-modal-heading">
+              <h2 id="lyrics-modal-title">Добавить текст песни</h2>
+              <button
+                className="lyrics-modal-close"
+                type="button"
+                aria-label="Закрыть"
+                disabled={uploading || searching}
+                onClick={() => setIsAddModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="lyrics-modal-tabs" role="group" aria-label="Источник текста">
+              <button
+                type="button"
+                className={lyricsMode === 'search' ? 'active' : ''}
+                aria-pressed={lyricsMode === 'search'}
+                onClick={() => {
+                  setLyricsMode('search');
+                  setModalError('');
+                }}
+              >
+                Поиск
+              </button>
+              <button
+                type="button"
+                className={lyricsMode === 'file' ? 'active' : ''}
+                aria-pressed={lyricsMode === 'file'}
+                onClick={() => {
+                  setLyricsMode('file');
+                  setModalError('');
+                }}
+              >
+                Свой LRC
+              </button>
+            </div>
+
+            {lyricsMode === 'search' ? (
+              <>
+                <form className="lyrics-search-form" onSubmit={handleSearch}>
+                  <label htmlFor="lyrics-search-query">Название песни или исполнитель</label>
+                  <div className="lyrics-search-controls">
+                    <input
+                      id="lyrics-search-query"
+                      type="search"
+                      maxLength={200}
+                      value={searchQuery}
+                      onChange={(event) => setSearchQuery(event.target.value)}
+                      placeholder="Например, Artist — Song"
+                    />
+                    <button className="btn btn-accent" type="submit" disabled={searching || uploading}>
+                      {searching ? 'Ищем…' : 'Искать'}
+                    </button>
+                  </div>
+                </form>
+                <div className="lyrics-search-results" aria-live="polite">
+                  {searchResults.map((result, index) => {
+                    const preview = parseLrc(result.syncedLyrics).lines
+                      .slice(0, 2)
+                      .map((line) => line.text)
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <button
+                        className="lyrics-search-result"
+                        type="button"
+                        key={`${result.id || 'result'}-${index}`}
+                        disabled={uploading}
+                        onClick={() => handleSelectSearchResult(result)}
+                      >
+                        <span className="lyrics-search-result-info">
+                          <strong>{result.trackName || 'Без названия'}</strong>
+                          <span>{[result.artistName, result.albumName].filter(Boolean).join(' · ')}</span>
+                          {preview && <small>{preview}</small>}
+                        </span>
+                        <span className="lyrics-search-result-action">
+                          {uploading ? 'Сохранение…' : 'Выбрать'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {!searching && searchResults.length === 0 && !modalError && (
+                    <p className="lyrics-search-empty">
+                      {hasSearched
+                        ? 'Синхронизированные тексты не найдены. Попробуйте изменить запрос.'
+                        : 'Найдите текст по названию или исполнителю песни.'}
+                    </p>
+                  )}
+                  {searchResults.length === 0 && !searching && modalError && (
+                    <p className="lyrics-search-empty">Попробуйте изменить запрос.</p>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="lyrics-file-picker">
+                <i className="fa-solid fa-cloud-arrow-up" aria-hidden="true" />
+                <strong>Загрузите свой файл .lrc</strong>
+                <span>Файл с временными метками, размером до 1 МБ</span>
+                <button
+                  className="btn btn-accent"
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {uploading ? 'Сохранение…' : 'Выбрать файл'}
+                </button>
+              </div>
+            )}
+
+            {modalError && <p className="lyrics-modal-error" role="alert">{modalError}</p>}
+            <div className="lyrics-modal-footer">
+              <button
+                className="btn"
+                type="button"
+                disabled={uploading || searching}
+                onClick={() => setIsAddModalOpen(false)}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
